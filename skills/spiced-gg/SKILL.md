@@ -132,6 +132,10 @@ Absolute URLs, protocol-relative `//` URLs, `data:` and `blob:` sources in a
 blocks scripts from other origins and `data:` URLs; a `blob:` URL your code
 creates at runtime is allowed.
 
+## Check the build before uploading
+
+Run `python3 scripts/check_build.py <folder or zip>` from this skill's folder. It checks the rules above that can be checked mechanically and lists what it cannot check. It reads files only and sends nothing anywhere. The platform's own checks at upload are what count.
+
 ## Checklist before uploading
 
 - [ ] `index.html` is at the zip root, not inside a wrapper folder.

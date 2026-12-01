@@ -26,6 +26,19 @@ Then ask your agent to build, package or upload your game for spiced.gg.
 | --- | --- |
 | `skills/spiced-gg/SKILL.md` | The build contract, the rejection traps and a pre-upload checklist. |
 | `skills/spiced-gg/references/` | One file per feature, loaded only when the agent needs it. |
+| `skills/spiced-gg/scripts/check_build.py` | A build checker for the documented upload rules. |
+
+## Checking a build
+
+```sh
+python3 skills/spiced-gg/scripts/check_build.py <folder-or-zip> [--json]
+```
+
+It checks an exported build or the zip you will upload against the rules in
+`SKILL.md` that can be checked mechanically, and lists the ones it cannot. Python
+3.8 or later, standard library only. It reads files and nothing else: no writes,
+no network. Exit code 0 means it found no problem, 1 means the upload would be
+refused, 2 means it did not run. The platform's own checks at upload are what count.
 
 ## Where it comes from
 
