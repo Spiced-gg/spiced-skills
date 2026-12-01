@@ -10,16 +10,25 @@ permissions:
 
 jobs:
   test:
+    name: test (current Python)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.8", "3.x"]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
-      - run: python3 -m unittest -v
+          python-version: "3.x"
+      - run: python3 --version && python3 -m unittest -v
+
+  # setup-python has no 3.8 build for the current ubuntu-latest image, so the
+  # oldest supported version runs in the official Python 3.8 container instead.
+  test-38:
+    name: test (Python 3.8)
+    runs-on: ubuntu-latest
+    container: python:3.8-slim
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 --version && python3 -m unittest -v
