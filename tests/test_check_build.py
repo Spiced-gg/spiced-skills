@@ -1,0 +1,435 @@
+"""Tests for skills/spiced-gg/scripts/check_build.py. Run: python3 -m unittest"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+import warnings
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SKILL_DIR = os.path.join(ROOT, "skills", "spiced-gg")
+SCRIPT = os.path.join(SKILL_DIR, "scripts", "check_build.py")
+SKILL_MD = os.path.join(SKILL_DIR, "SKILL.md")
+MANIFEST_MD = os.path.join(SKILL_DIR, "references", "remote-config-and-manifest.md")
+
+PASS = "PASSES the documented rules"
+FAIL = "WOULD BE REJECTED"
+
+INDEX_HEAD = (
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Clean fixture game</title>'
+    '<script type="application/json" id="fixture-cfg">{"fixtureSetting": true}</script></head>\n'
+)
+INDEX_BODY = '<body><canvas id="fixture-canvas"></canvas><script src="./main.js"></script>\n'
+INDEX_TAIL = '<iframe src="./frame.html" title="fixture frame"></iframe></body></html>\n'
+
+CLEAN = {
+    "index.html": INDEX_HEAD + INDEX_BODY + INDEX_TAIL,
+    "frame.html": "<!doctype html><html><head><title>Fixture frame page</title></head><body><p>Fixture frame body text</p></body></html>\n",
+    "main.js": 'document.getElementById("fixture-canvas").addEventListener("click", function () { return 1; });\n',
+    "style.css": "body { margin: 0; background: #101010; }\n",
+    "assets/fixture-sprite.png": b"\x89PNG\r\n\x1a\nfixture-not-really-a-png",
+    "platform.json": '{"engine": "Fixture Engine", "min_width": 640, "config": {"fixtureSpeed": 3}}\n',
+}
+
+
+def with_index(body_line, head=INDEX_HEAD):
+    files = dict(CLEAN)
+    files["index.html"] = head + INDEX_BODY + body_line + INDEX_TAIL
+    return files
+
+
+def write_tree(root, files):
+    for rel, content in files.items():
+        full = os.path.join(root, *rel.split("/"))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as fh:
+            fh.write(content.encode("utf-8") if isinstance(content, str) else content)
+
+
+def write_zip(path, files, prefix="", extra=None):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for rel, content in files.items():
+                zf.writestr(prefix + rel, content)
+            for info, content in (extra or []):
+                zf.writestr(info, content)
+
+
+def run_cli(path, *args):
+    proc = subprocess.run(
+        [sys.executable, "-I", SCRIPT, path] + list(args),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+        encoding="utf-8",
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def case_sensitive_fs(directory):
+    probe = os.path.join(directory, "CaseProbe")
+    open(probe, "w").close()
+    sensitive = not os.path.exists(os.path.join(directory, "caseprobe"))
+    os.remove(probe)
+    return sensitive
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.outputs = []
+        self.fixture_files = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def folder(self, files, name="build"):
+        d = os.path.join(self.tmp, name)
+        write_tree(d, files)
+        self.fixture_files.append(files)
+        return d
+
+    def zip(self, files, name="build.zip", prefix="", extra=None):
+        p = os.path.join(self.tmp, name)
+        write_zip(p, files, prefix, extra)
+        self.fixture_files.append(files)
+        return p
+
+    def check(self, path, *args):
+        code, out, err = run_cli(path, "--json", *args)
+        self.outputs.append(out + err)
+        text_code, text_out, text_err = run_cli(path, *args)
+        self.outputs.append(text_out + text_err)
+        self.assertEqual(code, text_code, "JSON and text runs disagree on the exit code")
+        return code, (json.loads(out) if out.strip() else None), text_out
+
+    def assert_only_rule(self, path, rule):
+        code, data, text = self.check(path)
+        rules = sorted(set(f["rule"] for f in data["findings"]))
+        self.assertEqual(rules, [rule], json.dumps(data["findings"], indent=2))
+        self.assertEqual(code, 1)
+        self.assertEqual(text.splitlines()[0], FAIL)
+        return data
+
+    def both(self, files, rule, folder_ok=True):
+        """Run the same fixture as a folder and as a zip; both must fail only `rule`."""
+        results = []
+        if folder_ok:
+            with self.subTest(kind="folder"):
+                results.append(self.assert_only_rule(self.folder(files), rule))
+        with self.subTest(kind="zip"):
+            results.append(self.assert_only_rule(self.zip(files), rule))
+        return results
+
+
+class CleanBuild(Base):
+    def test_clean_folder_passes(self):
+        code, data, text = self.check(self.folder(CLEAN))
+        self.assertEqual(code, 0, json.dumps(data, indent=2))
+        self.assertEqual(data["findings"], [])
+        self.assertEqual(text.splitlines()[0], PASS)
+
+    def test_clean_zip_passes(self):
+        code, data, text = self.check(self.zip(CLEAN))
+        self.assertEqual(code, 0, json.dumps(data, indent=2))
+        self.assertEqual(text.splitlines()[0], PASS)
+        self.assertEqual(data["warnings"], [])
+
+    def test_json_data_block_passes(self):
+        # CLEAN carries a <script type="application/json"> block in the entry document.
+        self.assertIn('type="application/json"', CLEAN["index.html"])
+        for path in (self.folder(CLEAN), self.zip(CLEAN)):
+            code, data, _ = self.check(path)
+            self.assertEqual(code, 0)
+
+    def test_footer_next_steps_and_wording(self):
+        code, data, text = self.check(self.folder(CLEAN))
+        lines = text.rstrip("\n").splitlines()
+        self.assertTrue(lines[-1].startswith("The platform's own checks at upload are what count"))
+        self.assertIn("uploading on spiced.gg asks you to confirm the build complies with the developer documentation", lines[-1])
+        self.assertIn("https://spiced.gg/developers/upload", text)
+        self.assertIn("zip from inside the build folder so index.html is at the root", text.lower())
+        self.assertIn("Not checked by this script: confirm yourself", text)
+        self.assertIn("Left out, not a rejection", text)
+        for item in ("ad network", "store or payment page", "Card-details", "Crypto miners", "signed-in player"):
+            self.assertIn(item, text)
+        self.assertIn("Spiced-gg/spiced-skills@", data["rules_source"])
+        self.assertIn(data["rules_source"], text)
+
+
+class Rejections(Base):
+    def test_wrapper_folder_zip(self):
+        p = self.zip(CLEAN, prefix="mygame/")
+        data = self.assert_only_rule(p, "index.html at the archive root")
+        self.assertIn("single wrapper folder", data["findings"][0]["why"])
+
+    def test_inline_script(self):
+        self.both(with_index("<script>window.fixtureInline = 1;</script>\n"), "No inline <script>")
+
+    def test_inline_script_in_other_html(self):
+        files = dict(CLEAN)
+        files["frame.html"] = "<html><head><title>Fixture frame two</title></head><body><script>fixtureFrame();</script></body></html>\n"
+        self.both(files, "No inline <script>")
+
+    def test_inline_module_script(self):
+        self.both(with_index('<script type="module">import "./main.js";</script>\n'), "No inline <script>")
+
+    def test_body_onload(self):
+        files = dict(CLEAN)
+        files["index.html"] = INDEX_HEAD + INDEX_BODY.replace("<body>", '<body onload="fixtureInit()">') + INDEX_TAIL
+        data = self.both(files, "No event-handler attributes")
+        self.assertIn("onload", data[0]["findings"][0]["why"])
+
+    def test_javascript_href(self):
+        self.both(with_index('<a href="javascript:fixtureGo()">Fixture link</a>\n'), "No javascript: URLs")
+
+    def test_javascript_form_action(self):
+        self.both(with_index('<form action=" JavaScript:fixtureSubmit()"><button>Fixture send</button></form>\n'), "No javascript: URLs")
+
+    def test_off_build_script_src(self):
+        for src in ("https://cdn.example.com/fixture-lib.js", "//cdn.example.com/fixture-lib.js", "data:text/javascript,fixture()", "blob:https://example.com/fixture-blob"):
+            with self.subTest(src=src.split(":")[0]):
+                self.both(with_index('<script src="%s"></script>\n' % src), "No <script src> off the build")
+
+    def test_case_collision(self):
+        files = dict(CLEAN)
+        files["Main.js"] = "console.log('fixture upper case twin');\n"
+        folder_ok = case_sensitive_fs(self.tmp)
+        self.both(files, "No two paths differing only in case", folder_ok=folder_ok)
+
+    def test_symlink_folder(self):
+        d = self.folder(CLEAN)
+        os.symlink("main.js", os.path.join(d, "fixture-link.js"))
+        self.assert_only_rule(d, "No symlinks or hard links")
+
+    def test_symlink_zip(self):
+        info = zipfile.ZipInfo("fixture-link.js")
+        info.create_system = 3
+        info.external_attr = (0o120777 << 16)
+        self.assert_only_rule(self.zip(CLEAN, extra=[(info, "main.js")]), "No symlinks or hard links")
+
+    def test_hard_link_folder(self):
+        d = self.folder(CLEAN)
+        os.link(os.path.join(d, "main.js"), os.path.join(d, "fixture-hard.js"))
+        self.assert_only_rule(d, "No symlinks or hard links")
+
+    def test_over_limit_html(self):
+        files = dict(CLEAN)
+        files["big.html"] = os.urandom(8 * 1024 * 1024 + 1)
+        self.both(files, "At most 8 MiB per HTML file")
+
+    def test_unknown_manifest_key(self):
+        files = dict(CLEAN)
+        files["platform.json"] = '{"engine": "Fixture Engine", "fixture_unknown_key": 1}\n'
+        self.both(files, "platform.json uses only documented keys and shapes")
+
+    def test_manifest_engine_too_long(self):
+        files = dict(CLEAN)
+        files["platform.json"] = json.dumps({"engine": "E" * 41}) + "\n"
+        self.both(files, "platform.json uses only documented keys and shapes")
+
+    def test_missing_head(self):
+        files = dict(CLEAN)
+        files["index.html"] = "<!doctype html><title>Fixture headless</title>\n" + INDEX_BODY + INDEX_TAIL
+        self.both(files, "Entry document must contain exactly one <head>")
+
+    def test_two_heads(self):
+        files = with_index("<head><title>Fixture second head</title></head>\n")
+        self.both(files, "Entry document must contain exactly one <head>")
+
+    def test_unterminated_comment(self):
+        files = dict(CLEAN)
+        files["index.html"] = INDEX_HEAD + INDEX_BODY + INDEX_TAIL + "<!-- fixture comment never closed\n"
+        self.both(files, "Entry document must parse unambiguously")
+
+    def test_unterminated_tag(self):
+        files = dict(CLEAN)
+        files["index.html"] = INDEX_HEAD + INDEX_BODY + INDEX_TAIL + '<div class="fixture-unclosed\n'
+        self.both(files, "Entry document must parse unambiguously")
+
+    def test_windows_reserved_name(self):
+        files = dict(CLEAN)
+        files["con.js"] = "console.log('fixture reserved');\n"
+        self.both(files, "No Windows reserved names")
+
+    def test_name_ending_in_dot_zip(self):
+        files = dict(CLEAN)
+        files["fixture-trailing."] = "fixture trailing dot\n"
+        self.assert_only_rule(self.zip(files), "No names ending in a space or a dot")
+
+    def test_control_character_zip(self):
+        files = dict(CLEAN)
+        files["fixture\x01ctl.js"] = "console.log('fixture control');\n"
+        self.assert_only_rule(self.zip(files), "No control characters in names")
+
+    def test_absolute_path_zip(self):
+        self.assert_only_rule(self.zip(CLEAN, extra=[(zipfile.ZipInfo("/fixture-abs.js"), "x")]), "No absolute paths")
+
+    def test_dotdot_zip(self):
+        self.assert_only_rule(self.zip(CLEAN, extra=[(zipfile.ZipInfo("../fixture-up.js"), "x")]), "No paths climbing out with ..")
+
+    def test_duplicate_zip(self):
+        self.assert_only_rule(self.zip(CLEAN, extra=[(zipfile.ZipInfo("./main.js"), "x")]), "No two entries resolving to the same path")
+
+    def test_long_name_zip(self):
+        files = dict(CLEAN)
+        files["n" * 256 + ".js"] = "x"
+        self.assert_only_rule(self.zip(files), "Name length")
+
+    def test_compression_ratio_zip(self):
+        files = dict(CLEAN)
+        files["fixture-empty.bin"] = b"\x00" * (2 * 1024 * 1024)
+        self.assert_only_rule(self.zip(files), "No file compressed beyond 200:1")
+
+
+class LeftOut(Base):
+    def test_unserved_file_is_left_out_with_reference_warning(self):
+        files = dict(CLEAN)
+        files["assets/fixture-logo.svg"] = "<svg xmlns='http://www.w3.org/2000/svg'></svg>\n"
+        files["main.js"] = CLEAN["main.js"] + 'var fixtureImg = "assets/fixture-logo.svg";\n'
+        for path in (self.folder(files), self.zip(files)):
+            code, data, text = self.check(path)
+            self.assertEqual(code, 0, json.dumps(data["findings"]))
+            self.assertIn("assets/fixture-logo.svg", [r["path"] for r in data["left_out"]])
+            self.assertIn("Reference to a left-out file", [w["rule"] for w in data["warnings"]])
+
+    def test_nested_archive_left_out(self):
+        files = dict(CLEAN)
+        files["fixture-extra.zip"] = b"PK fixture"
+        code, data, _ = self.check(self.zip(files))
+        self.assertEqual(code, 0)
+        self.assertIn("archive inside the archive", data["left_out"][0]["reason"])
+
+    def test_off_site_iframe_is_a_warning(self):
+        files = dict(CLEAN)
+        files["index.html"] = INDEX_HEAD + INDEX_BODY + '<iframe src="https://example.com/fixture-embed"></iframe></body></html>\n'
+        code, data, _ = self.check(self.folder(files))
+        self.assertEqual(code, 0)
+        self.assertIn("<iframe> must load a page from the build", [w["rule"] for w in data["warnings"]])
+
+
+class Refusals(Base):
+    def test_project_root_with_git(self):
+        files = dict(CLEAN)
+        files[".git/HEAD"] = "ref: refs/heads/fixture\n"
+        d = self.folder(files)
+        code, out, err = run_cli(d)
+        self.assertEqual(code, 2)
+        self.assertIn("exported build", err)
+        code, _, _ = run_cli(d, "--force")
+        self.assertIn(code, (0, 1))
+
+    def test_project_root_with_env_zip(self):
+        files = dict(CLEAN)
+        files[".env"] = "FIXTURE_VALUE=placeholder\n"
+        code, out, err = run_cli(self.zip(files))
+        self.assertEqual(code, 2)
+
+    def test_no_index_anywhere(self):
+        files = {"main.js": "console.log('fixture no index');\n"}
+        code, out, err = run_cli(self.folder(files))
+        self.assertEqual(code, 2)
+        code, out, _ = run_cli(self.folder(files, "b2"), "--force")
+        self.assertEqual(code, 1)
+
+    def test_usage_errors(self):
+        self.assertEqual(run_cli(os.path.join(self.tmp, "missing"))[0], 2)
+        bad = os.path.join(self.tmp, "notazip.zip")
+        with open(bad, "w") as fh:
+            fh.write("fixture not a zip\n")
+        self.assertEqual(run_cli(bad)[0], 2)
+
+    def test_read_only(self):
+        d = self.folder(CLEAN)
+        before = sorted((r, sorted(f)) for r, _, f in os.walk(d))
+        self.check(d)
+        self.assertEqual(before, sorted((r, sorted(f)) for r, _, f in os.walk(d)))
+
+
+class OutputSafety(unittest.TestCase):
+    def test_no_output_line_contains_fixture_content(self):
+        """Run every Rejections and LeftOut test, then look for fixture lines in their output."""
+        outputs, fixtures = [], []
+        loader = unittest.TestLoader()
+        for cls in (CleanBuild, Rejections, LeftOut):
+            for name in loader.getTestCaseNames(cls):
+                case = cls(name)
+                case.setUp()
+                try:
+                    getattr(case, name)()
+                finally:
+                    outputs.extend(case.outputs)
+                    fixtures.extend(case.fixture_files)
+                    case.tearDown()
+        content_lines = set()
+        for files in fixtures:
+            for content in files.values():
+                if isinstance(content, bytes):
+                    continue
+                for line in content.splitlines():
+                    if len(line.strip()) >= 6:
+                        content_lines.add(line.strip())
+        self.assertTrue(content_lines)
+        self.assertTrue(outputs)
+        for out in outputs:
+            for out_line in out.splitlines():
+                for line in content_lines:
+                    self.assertNotIn(line, out_line)
+
+    def test_forbidden_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, CLEAN)
+            for args in ((), ("--json",)):
+                _, out, _ = run_cli(tmp, *args)
+                for word in ("approved", "compliant", "will pass upload"):
+                    self.assertNotIn(word, out.lower())
+
+
+class Constants(unittest.TestCase):
+    SOURCES = {"SKILL.md": SKILL_MD, "references/remote-config-and-manifest.md": MANIFEST_MD}
+
+    @staticmethod
+    def rendering(name, value):
+        for suffix, fmt in (("_GIB", "%d GiB"), ("_MIB", "%d MiB"), ("_GB", "%d GB"), ("_KB", "%d KB"), ("_RATIO", "%d:1")):
+            if name.endswith(suffix):
+                return [fmt % value]
+        return ["{:,}".format(value), str(value)]
+
+    def test_every_limit_constant_matches_its_document(self):
+        with open(SCRIPT, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        docs = {}
+        for key, path in self.SOURCES.items():
+            with open(path, encoding="utf-8") as fh:
+                docs[key] = " ".join(fh.read().split())
+        found = {}
+        for i, line in enumerate(lines):
+            m = re.match(r"((?:MANIFEST_)?MAX_[A-Z_]+) = (\d+)$", line)
+            if not m:
+                continue
+            name, value = m.group(1), int(m.group(2))
+            c = re.match(r'# (SKILL\.md|references/remote-config-and-manifest\.md): "(.*)"$', lines[i - 1])
+            self.assertIsNotNone(c, "%s has no quoted source comment" % name)
+            source, quote = c.group(1), c.group(2)
+            if name.startswith("MAX_"):
+                self.assertEqual(source, "SKILL.md", name)
+            self.assertIn(" ".join(quote.split()), docs[source], "%s: quote not found in %s" % (name, source))
+            hits = [r for r in self.rendering(name, value) if re.search(r"(?<![\d,.])%s(?!,?\d)" % re.escape(r), quote)]
+            self.assertTrue(hits, "%s = %d does not appear in its quote" % (name, value))
+            found[name] = value
+        self.assertGreaterEqual(len([n for n in found if n.startswith("MAX_")]), 8)
+
+    def test_no_em_dashes(self):
+        for path in (SCRIPT, __file__, SKILL_MD):
+            with open(path, encoding="utf-8") as fh:
+                self.assertNotIn(chr(0x2014), fh.read(), path)
+
+
+if __name__ == "__main__":
+    unittest.main()
