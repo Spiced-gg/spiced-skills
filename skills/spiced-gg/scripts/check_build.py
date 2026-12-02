@@ -128,6 +128,34 @@ DATA_BLOCK_TYPE = "application/json"
 JS_URL_ATTRS_DOCUMENTED = frozenset(["href", "xlink:href", "action", "formaction"])
 JS_URL_ATTRS_OTHER = frozenset(["src", "data", "poster", "background", "cite"])
 
+# HTML Standard: the event handler content attributes, which are the attributes
+# of the GlobalEventHandlers and WindowEventHandlers interface mixins (the names
+# DocumentAndElementEventHandlers once held, oncopy, oncut and onpaste, are now
+# in GlobalEventHandlers). Source:
+# https://html.spec.whatwg.org/multipage/webappapis.html#idl-definitions
+# checked against https://html.spec.whatwg.org/multipage/indices.html#ix-event-handlers
+# Fetched 2026-12-01.
+EVENT_HANDLER_ATTRS = frozenset((
+    "onabort", "onafterprint", "onauxclick", "onbeforeinput", "onbeforematch",
+    "onbeforeprint", "onbeforetoggle", "onbeforeunload", "onblur", "oncancel",
+    "oncanplay", "oncanplaythrough", "onchange", "onclick", "onclose", "oncommand",
+    "oncontextlost", "oncontextmenu", "oncontextrestored", "oncopy", "oncuechange",
+    "oncut", "ondblclick", "ondrag", "ondragend", "ondragenter", "ondragleave",
+    "ondragover", "ondragstart", "ondrop", "ondurationchange", "onemptied", "onended",
+    "onerror", "onfocus", "onformdata", "onhashchange", "oninput", "oninvalid",
+    "onkeydown", "onkeypress", "onkeyup", "onlanguagechange", "onload", "onloadeddata",
+    "onloadedmetadata", "onloadstart", "onmessage", "onmessageerror", "onmousedown",
+    "onmouseenter", "onmouseleave", "onmousemove", "onmouseout", "onmouseover",
+    "onmouseup", "onoffline", "ononline", "onpagehide", "onpagereveal", "onpageshow",
+    "onpageswap", "onpaste", "onpause", "onplay", "onplaying", "onpopstate",
+    "onprogress", "onratechange", "onrejectionhandled", "onreset", "onresize",
+    "onscroll", "onscrollend", "onsecuritypolicyviolation", "onseeked", "onseeking",
+    "onselect", "onslotchange", "onstalled", "onstorage", "onsubmit", "onsuspend",
+    "ontimeupdate", "ontoggle", "onunhandledrejection", "onunload", "onvolumechange",
+    "onwaiting", "onwebkitanimationend", "onwebkitanimationiteration",
+    "onwebkitanimationstart", "onwebkittransitionend", "onwheel",
+))
+
 VERDICT_PASS = "PASSES the documented rules"
 VERDICT_FAIL = "WOULD BE REJECTED"
 UPLOAD_URL = "https://spiced.gg/developers/upload"
@@ -400,6 +428,7 @@ class BuildHTMLParser(HTMLParser):
         self.script_srcs = []
         self.iframes = []
         self.event_attrs = []
+        self.event_lookalikes = []
         self.js_urls = []
         self.js_urls_other = []
         self._in_src_script = False
@@ -408,8 +437,10 @@ class BuildHTMLParser(HTMLParser):
         first = {}
         for name, value in attrs:
             first.setdefault(name, value)
-            if re.fullmatch(r"on[a-z][a-z0-9_\-]*", name):
+            if name in EVENT_HANDLER_ATTRS:
                 self.event_attrs.append((tag, name))
+            elif re.fullmatch(r"on[a-z][a-z0-9_\-]*", name):
+                self.event_lookalikes.append((tag, name))
             if value and classify_url(value) == "a javascript: URL":
                 if name in JS_URL_ATTRS_DOCUMENTED:
                     self.js_urls.append((tag, name))
@@ -511,6 +542,13 @@ def scan_html(source, entry, is_entry, files_by_path, report):
             path,
             "<%s> has an %s attribute; script in an attribute is refused." % (safe_name(tag), safe_name(name)),
             "Attach the handler from a .js file with addEventListener.",
+        )
+    for tag, name in p.event_lookalikes:
+        report.warn(
+            "Attribute that looks like an event handler",
+            path,
+            "<%s> has an %s attribute; the name looks like an event handler but is not one the HTML Standard defines. The documentation names onclick and onload as examples and does not list which names are refused." % (safe_name(tag), safe_name(name)),
+            "Remove it, or if it is meant as a handler, attach the behaviour from a .js file with addEventListener.",
         )
     for tag, name in p.js_urls:
         report.fail(

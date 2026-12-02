@@ -1,5 +1,6 @@
 """Tests for skills/spiced-gg/scripts/check_build.py. Run: python3 -m unittest"""
 
+import importlib.util
 import json
 import os
 import re
@@ -286,6 +287,48 @@ class Rejections(Base):
         files = dict(CLEAN)
         files["fixture-empty.bin"] = b"\x00" * (2 * 1024 * 1024)
         self.assert_only_rule(self.zip(files), "No file compressed beyond 200:1")
+
+
+class EventHandlers(Base):
+    LOOKALIKE = "Attribute that looks like an event handler"
+
+    def results(self, files):
+        for path in (self.folder(files), self.zip(files)):
+            code, data, text = self.check(path)
+            yield code, data, text
+
+    def test_on_words_that_are_not_handlers_pass(self):
+        files = with_index('<div once only onboarding>Fixture words</div>\n')
+        for code, data, text in self.results(files):
+            self.assertEqual(code, 0, json.dumps(data, indent=2))
+            self.assertEqual(data["findings"], [])
+            self.assertEqual(text.splitlines()[0], PASS)
+
+    def test_spec_handlers_fail(self):
+        for name in ("onclick", "onload", "ontoggle"):
+            with self.subTest(name=name):
+                data = self.both(with_index('<div %s="fixtureGo()">Fixture</div>\n' % name), "No event-handler attributes")
+                self.assertIn(name, data[0]["findings"][0]["why"])
+
+    def test_made_up_on_name_warns(self):
+        for code, data, text in self.results(with_index('<div onfoo="fixtureGo()">Fixture</div>\n')):
+            self.assertEqual(code, 0, json.dumps(data, indent=2))
+            self.assertEqual(data["findings"], [])
+            hits = [w for w in data["warnings"] if w["rule"] == self.LOOKALIKE]
+            self.assertEqual(len(hits), 1, json.dumps(data["warnings"], indent=2))
+            self.assertIn("onfoo", hits[0]["why"])
+            self.assertIn("HTML Standard", hits[0]["why"])
+
+    def test_event_handler_set(self):
+        spec = importlib.util.spec_from_file_location("check_build_under_test", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        attrs = module.EVENT_HANDLER_ATTRS
+        self.assertIsInstance(attrs, frozenset)
+        self.assertIn("onclick", attrs)
+        self.assertIn("onload", attrs)
+        for name in attrs:
+            self.assertTrue(name.startswith("on"), name)
 
 
 class LeftOut(Base):
