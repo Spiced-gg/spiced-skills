@@ -3,11 +3,15 @@
 import importlib.util
 import json
 import os
+import contextlib
+import io
 import random
 import re
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import warnings
 from unittest import mock
@@ -91,15 +95,48 @@ def write_zip(path, files, prefix="", extra=None):
                 zf.writestr(info, content)
 
 
-def run_cli(path, *args):
+def run_cli(path, *args, timeout=120):
     proc = subprocess.run(
         [sys.executable, "-I", SCRIPT, path] + list(args),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         universal_newlines=True,
         encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
     )
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def page(x):
+    return "<!doctype html><html><head><title>t</title></head><body>" + x + "</body></html>\n"
+
+
+def patch_central(path, name, flag_or=0, version_needed=None, crc_xor=0, new_name=None):
+    """Patch one central-directory record of a zip in place (zip format, APPNOTE 4.3.12)."""
+    with open(path, "rb") as fh:
+        data = bytearray(fh.read())
+    eocd = data.rfind(b"PK\x05\x06")
+    count, _, offset = struct.unpack_from("<HII", data, eocd + 10)
+    i = offset
+    for _ in range(count):
+        assert data[i:i + 4] == b"PK\x01\x02"
+        nlen, elen, clen = struct.unpack_from("<HHH", data, i + 28)
+        if bytes(data[i + 46:i + 46 + nlen]) == name.encode("utf-8"):
+            if flag_or:
+                struct.pack_into("<H", data, i + 8, struct.unpack_from("<H", data, i + 8)[0] | flag_or)
+            if version_needed is not None:
+                struct.pack_into("<H", data, i + 6, version_needed)
+            if crc_xor:
+                struct.pack_into("<I", data, i + 16, struct.unpack_from("<I", data, i + 16)[0] ^ crc_xor)
+            if new_name is not None:
+                assert len(new_name) == nlen
+                data[i + 46:i + 46 + nlen] = new_name
+            with open(path, "wb") as fh:
+                fh.write(bytes(data))
+            return
+        i += 46 + nlen + elen + clen
+    raise AssertionError("no central-directory record for %r" % name)
 
 
 def case_sensitive_fs(directory):
@@ -245,11 +282,6 @@ class Rejections(Base):
         info.external_attr = (0o120777 << 16)
         self.assert_only_rule(self.zip(CLEAN, extra=[(info, "main.js")]), "No symlinks or hard links")
 
-    def test_hard_link_folder(self):
-        d = self.folder(CLEAN)
-        os.link(os.path.join(d, "main.js"), os.path.join(d, "fixture-hard.js"))
-        self.assert_only_rule(d, "No symlinks or hard links")
-
     def test_over_limit_html(self):
         files = dict(CLEAN)
         files["big.html"] = os.urandom(8 * 1024 * 1024 + 1)
@@ -380,8 +412,6 @@ class Rejections(Base):
 
 
 class EventHandlers(Base):
-    LOOKALIKE = "Attribute that looks like an event handler"
-
     def results(self, files):
         for path in (self.folder(files), self.zip(files)):
             code, data, text = self.check(path)
@@ -401,23 +431,16 @@ class EventHandlers(Base):
                 data = self.both(with_index('<div %s="fixtureGo()">Fixture</div>\n' % name), "No event-handler attributes")
                 self.assertIn(name, data[0]["findings"][0]["why"])
 
-    def test_made_up_on_name_warns(self):
-        for code, data, text in self.results(with_index('<div onfoo="fixtureGo()">Fixture</div>\n')):
-            self.assertEqual(code, 0, json.dumps(data, indent=2))
-            self.assertEqual(data["findings"], [])
-            hits = [w for w in data["warnings"] if w["rule"] == self.LOOKALIKE]
-            self.assertEqual(len(hits), 1, json.dumps(data["warnings"], indent=2))
-            self.assertIn("onfoo", hits[0]["why"])
-            self.assertIn("list of refused names", hits[0]["why"])
-
-    def test_unlisted_standard_handler_warns(self):
-        # Defined by the HTML Standard but not on the published list, so not a rejection.
-        for name in ("oncommand", "onpagereveal"):
+    def test_unlisted_on_names_pass_without_warnings(self):
+        # SKILL.md: "An attribute that only starts with `on` (`once`, `only`,
+        # `onboarding`) is fine." That covers made-up names and HTML Standard
+        # handlers that are not on the published list.
+        for name in ("onfoo", "oncommand", "onpagereveal"):
             with self.subTest(name=name):
                 for code, data, text in self.results(with_index('<div %s="fixtureGo()">Fixture</div>\n' % name)):
                     self.assertEqual(code, 0, json.dumps(data, indent=2))
                     self.assertEqual(data["findings"], [])
-                    self.assertIn(self.LOOKALIKE, [w["rule"] for w in data["warnings"]])
+                    self.assertEqual(data["warnings"], [])
 
     def test_event_handler_set(self):
         attrs = load_module().EVENT_HANDLER_ATTRS
@@ -636,6 +659,264 @@ class Refusals(Base):
         before = sorted((r, sorted(f)) for r, _, f in os.walk(d))
         self.check(d)
         self.assertEqual(before, sorted((r, sorted(f)) for r, _, f in os.walk(d)))
+
+
+class Adversarial(Base):
+    """Fixtures from an adversarial review. Each has a timeout so a hang counts as a failure."""
+
+    def timed(self, path, *args, limit=2.0):
+        start = time.monotonic()
+        code, out, err = run_cli(path, "--json", *args, timeout=max(30, limit * 5))
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, limit, "took %.1f s" % elapsed)
+        self.assertNotIn("Traceback", err)
+        return code, out, err
+
+    def rules(self, out):
+        data = json.loads(out)
+        return sorted(set(f["rule"] for f in data["findings"])), data
+
+    # 1. Long unbroken runs in scanned text must not hang the reference scan.
+    def test_long_run_does_not_hang(self):
+        run = "var d='" + "0123456789abcdef" * 18750 + "';"
+        for name in ("big.js", "big.css", "big.html"):
+            with self.subTest(name=name):
+                files = dict(CLEAN)
+                files[name] = run
+                files["LICENSE"] = "fixture licence text"
+                code, out, err = self.timed(self.folder(files, name="b-" + name.replace(".", "-")))
+                self.assertEqual(code, 0, out + err)
+
+    # 2. No pass verdict when a page or the manifest cannot be read.
+    def assert_unread(self, path, name):
+        code, out, err = self.timed(path)
+        self.assertEqual(code, 2, out + err)
+        data = json.loads(out)
+        self.assertTrue(data.get("refused"), out)
+        self.assertIn(name, data["message"])
+        self.assertNotIn(PASS, out)
+        code, out, err = run_cli(path)
+        self.assertEqual(code, 2)
+        self.assertNotIn(PASS, out + err)
+        self.assertIn(name, err)
+
+    def test_encrypted_index_is_not_a_pass(self):
+        p = self.zip(CLEAN)
+        patch_central(p, "index.html", flag_or=0x1)
+        self.assert_unread(p, "index.html")
+
+    def test_bad_crc_index_is_not_a_pass(self):
+        p = self.zip(CLEAN)
+        patch_central(p, "index.html", crc_xor=0xFFFFFFFF)
+        self.assert_unread(p, "index.html")
+
+    def test_encrypted_manifest_is_not_a_pass(self):
+        p = self.zip(CLEAN)
+        patch_central(p, "platform.json", flag_or=0x1)
+        self.assert_unread(p, "platform.json")
+
+    # 3. No tracebacks.
+    def test_bad_utf8_name_is_unreadable_archive(self):
+        files = dict(CLEAN)
+        files["abcd"] = "fixture"
+        p = self.zip(files)
+        patch_central(p, "abcd", flag_or=0x800, new_name=b"\xff\xfe\xfd\xfc")
+        code, out, err = self.timed(p)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("Not a readable zip archive", json.loads(out)["message"])
+
+    def test_version_needed_99_is_unreadable_archive(self):
+        p = self.zip(CLEAN)
+        patch_central(p, "main.js", version_needed=99)
+        code, out, err = self.timed(p)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("Not a readable zip archive", json.loads(out)["message"])
+
+    def test_unexpected_exception_is_one_line_and_exit_3(self):
+        module = load_module()
+        p = self.zip(CLEAN)
+        for args in ([p, "--json"], [p]):
+            with self.subTest(args=args[1:]):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(module, "run", side_effect=ValueError("fixture boom")):
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        code = module.main(args)
+                self.assertEqual(code, 3)
+                text = out.getvalue() + err.getvalue()
+                self.assertNotIn("Traceback", text)
+                self.assertEqual(len(text.strip().splitlines()), 1, text)
+                if "--json" in args:
+                    self.assertTrue(json.loads(out.getvalue())["error"])
+
+    def test_help_states_exit_codes(self):
+        code, out, err = run_cli("--help")
+        self.assertEqual(code, 0)
+        for line in ("0", "1", "2", "3"):
+            self.assertRegex(out, r"(?m)^\s*%s\b" % line)
+        doc = load_module().__doc__
+        for word in ("Exit codes", "WOULD BE REJECTED"):
+            self.assertIn(word, doc)
+
+    # 4. Deep paths finish quickly with bounded output.
+    def test_deep_path(self):
+        p = self.zip(CLEAN, extra=[(zipfile.ZipInfo("a/" * 32000 + "x.js"), "x")])
+        code, out, err = self.timed(p)
+        self.assertEqual(code, 1, out[:2000] + err)
+        rules, data = self.rules(out)
+        self.assertEqual(rules, ["Path length"])
+        self.assertLess(len(out), 20000)
+
+    # 5. Empty comments per the HTML Standard, on every Python.
+    def test_abrupt_empty_comments_do_not_hide_script(self):
+        for form in ("<!-->", "<!--->"):
+            with self.subTest(form=form):
+                files = dict(CLEAN)
+                files["index.html"] = page(form + "<script>alert(1)</script><!-- -->")
+                code, out, err = self.timed(self.zip(files))
+                self.assertEqual(code, 1, out + err)
+                self.assertEqual(self.rules(out)[0], ["No inline <script>"])
+
+    def test_parser_differences_between_python_versions(self):
+        # Each of these got a different verdict on Python 3.8 and 3.9 than on
+        # 3.10 and later before the parser applied the HTML Standard itself.
+        fail = (
+            "<!-- x --!><script>alert(1)</script><!-- -->",
+            '<script src="./main.js"></script x><script>alert(1)</script>',
+            '<script src="./main.js"></script/><script>alert(1)</script>',
+            '<style></style x="y>"><script>alert(1)</script>',
+        )
+        hidden = (
+            "<!---!><script>alert(1)</script><!-- -->",
+            "<title><script>alert(1)</script></title>",
+            "<textarea><script>alert(1)</script></textarea>",
+            "<xmp><script>alert(1)</script></xmp>",
+            "<iframe><script>alert(1)</script></iframe>",
+            "<noembed><script>alert(1)</script></noembed>",
+            "<noframes><script>alert(1)</script></noframes>",
+            "<plaintext></plaintext><script>alert(1)</script>",
+        )
+        for x, expect in [(x, 1) for x in fail] + [(x, 0) for x in hidden]:
+            with self.subTest(x=x[:24]):
+                files = dict(CLEAN)
+                files["index.html"] = page(x)
+                code, out, err = self.timed(self.zip(files))
+                self.assertEqual(code, expect, out + err)
+                if expect:
+                    self.assertEqual(self.rules(out)[0], ["No inline <script>"])
+
+    # 6. URL stripping per the URL Standard.
+    def test_c0_control_before_url_is_stripped(self):
+        for x, rule in (
+            ('<a href="\x01javascript:alert(1)">t</a>', "No javascript: URLs"),
+            ('<script src="\x01https://cdn.example.com/x.js"></script>', "No <script src> off the build"),
+        ):
+            with self.subTest(rule=rule):
+                files = dict(CLEAN)
+                files["index.html"] = page(x)
+                code, out, err = self.timed(self.zip(files))
+                self.assertEqual(code, 1, out + err)
+                self.assertEqual(self.rules(out)[0], [rule])
+
+    def test_no_break_space_before_url_is_not_stripped(self):
+        files = dict(CLEAN)
+        files["index.html"] = page('<a href=" javascript:x()">t</a>')
+        code, out, err = self.timed(self.zip(files))
+        self.assertEqual(code, 0, out + err)
+
+    # 7. ".." that stays inside the archive is a warning.
+    def test_dotdot_inside_archive_warns(self):
+        p = self.zip(CLEAN, extra=[(zipfile.ZipInfo("a/b/../c.js"), "x")])
+        code, out, err = self.timed(p)
+        self.assertEqual(code, 0, out + err)
+        data = json.loads(out)
+        hits = [w for w in data["warnings"] if w["rule"] == "A .. component inside the archive"]
+        self.assertEqual(len(hits), 1, json.dumps(data["warnings"], indent=2))
+        self.assertIn("stays inside the archive", hits[0]["why"])
+
+    def test_dotdot_climbing_out_still_fails(self):
+        for name in ("../x.js", "a/../../x.js"):
+            with self.subTest(name=name):
+                p = self.zip(CLEAN, name="d.zip", extra=[(zipfile.ZipInfo(name), "x")])
+                code, out, err = self.timed(p)
+                self.assertEqual(code, 1, out + err)
+                self.assertEqual(self.rules(out)[0], ["No paths climbing out with .."])
+
+    # 8. A hard link in a folder is a warning; a symlink still fails.
+    def test_hard_link_in_folder_warns(self):
+        d = self.folder(CLEAN)
+        os.link(os.path.join(d, "main.js"), os.path.join(d, "fixture-hard.js"))
+        code, out, err = self.timed(d)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("Hard link in the folder", [w["rule"] for w in json.loads(out)["warnings"]])
+
+    # 9. A zip with no index.html anywhere is rejected, not refused.
+    def test_zip_without_index_is_rejected(self):
+        p = self.zip({"main.js": "console.log('fixture no index');\n"})
+        code, out, err = self.timed(p)
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(self.rules(out)[0], ["index.html at the archive root"])
+        code, out, err = run_cli(p)
+        self.assertEqual(out.splitlines()[0], FAIL)
+
+    # 10a. The real ratio, to one decimal.
+    def test_ratio_has_one_decimal(self):
+        files = dict(CLEAN)
+        files["fixture-empty.bin"] = b"\x00" * (2 * 1024 * 1024)
+        code, out, err = self.timed(self.zip(files))
+        why = [f["why"] for f in json.loads(out)["findings"] if f["rule"] == "No file compressed beyond 200:1"][0]
+        self.assertRegex(why, r"about \d+\.\d:1")
+
+    # 10b. Unclosed RCDATA and raw-text elements are a warning naming the element.
+    def test_unclosed_text_elements_warn(self):
+        for name, html in (
+            ("title", "<!doctype html><html><head><title></head><body></body></html>\n"),
+            ("textarea", page("<textarea>")),
+            ("style", page("<style>")),
+        ):
+            with self.subTest(name=name):
+                files = dict(CLEAN)
+                files["index.html"] = html
+                code, out, err = self.timed(self.zip(files, name=name + ".zip"))
+                data = json.loads(out)
+                self.assertEqual(code, 0, out + err)
+                hits = [w for w in data["warnings"] if w["rule"] == "Unclosed <%s>" % name]
+                self.assertEqual(len(hits), 1, json.dumps(data["warnings"], indent=2))
+
+    # 10c. Names that only start with "on" get no warning at all.
+    def test_on_words_get_no_warning(self):
+        for x in ("<div once only onboarding>t</div>", '<div onfoo="x()">t</div>'):
+            with self.subTest(x=x[:12]):
+                files = dict(CLEAN)
+                files["index.html"] = page(x)
+                for path in (self.folder(files, name="f%d" % len(x)), self.zip(files, name="z%d.zip" % len(x))):
+                    code, out, err = self.timed(path)
+                    data = json.loads(out)
+                    self.assertEqual(code, 0, out + err)
+                    self.assertEqual(data["warnings"], [])
+
+    # 11. <base href> that leaves the build.
+    def test_base_href_off_build_warns(self):
+        for href in ("https://cdn.example.com/", "//cdn.example.com/", "/", "../"):
+            with self.subTest(href=href):
+                files = dict(CLEAN)
+                files["index.html"] = page('<base href="%s">' % href)
+                code, out, err = self.timed(self.zip(files, name="b.zip"))
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("<base href> outside the build", [w["rule"] for w in json.loads(out)["warnings"]])
+
+    def test_base_href_inside_build_passes(self):
+        files = dict(CLEAN)
+        files["index.html"] = page('<base href="./">')
+        code, out, err = self.timed(self.zip(files))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out)["warnings"], [])
+
+    # 12. What this parser cannot see.
+    def test_not_checked_names_parser_blind_spots(self):
+        code, out, err = self.timed(self.zip(CLEAN))
+        text = " ".join(json.loads(out)["not_checked"])
+        for words in ("CDATA marker", "<svg> or <math>", "<!--<script>"):
+            self.assertIn(words, text)
 
 
 class OutputSafety(unittest.TestCase):

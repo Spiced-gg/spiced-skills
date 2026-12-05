@@ -8,9 +8,17 @@ no network connection and never prints file contents. The platform's own checks
 at upload are what count.
 
 Standard library only, Python 3.8 or later.
+
+Exit codes:
+  0  PASSES the documented rules.
+  1  WOULD BE REJECTED: at least one finding. Never used for anything else.
+  2  Refused to check: not a build, not a readable zip, or a page or
+     platform.json that could not be read, so no verdict is given.
+  3  Internal error in this script; no verdict is given.
 """
 
 import argparse
+import io
 import json
 import os
 import posixpath
@@ -193,13 +201,33 @@ NOT_CHECKED_ALWAYS = [
     "Parse problems html.parser cannot report reliably, beyond unterminated comments, tags, script elements, CDATA sections and declarations.",
     "Whether content before <head> in the entry document starts a <body> without a <body> tag (only an explicit <body> tag before <head> is checked).",
     "Script, handlers or HTML your code creates at runtime (for example through innerHTML).",
+    "Inline script this parser cannot see because a CDATA marker (<![CDATA[) in ordinary HTML content hides it.",
+    "Inline script this parser cannot see because it sits inside a <style> or <title> within <svg> or <math>, where browsers do not treat those elements as text.",
+    "Inline script this parser cannot see because a \"<!--<script>\" sequence inside a script element changes where that script element ends.",
 ]
-EXIT_PASS, EXIT_FAIL, EXIT_REFUSED = 0, 1, 2
+EXIT_PASS, EXIT_FAIL, EXIT_REFUSED, EXIT_ERROR = 0, 1, 2, 3
+EXIT_CODES_HELP = """exit codes:
+  0  PASSES the documented rules
+  1  WOULD BE REJECTED (at least one finding); never used for anything else
+  2  refused to check: not a build, not a readable zip, or a page or
+     platform.json that could not be read; no verdict
+  3  internal error in this script; no verdict"""
 LIST_LIMIT = 50
 
 
 class Refused(Exception):
     """The script will not check this path."""
+
+
+class Unread(Refused):
+    """A page, platform.json or folder could not be read, so no verdict is given."""
+
+    def __init__(self, unread):
+        self.unread = unread
+        listed = "; ".join("%s: %s" % (u["path"] or ".", u["reason"]) for u in unread[:LIST_LIMIT])
+        if len(unread) > LIST_LIMIT:
+            listed += "; and %d more" % (len(unread) - LIST_LIMIT)
+        Refused.__init__(self, "Could not read %d file%s, so no verdict is given. %s." % (len(unread), "" if len(unread) == 1 else "s", listed))
 
 
 # ---------------------------------------------------------------------------
@@ -259,9 +287,19 @@ def is_silent_leftover(path):
     )
 
 
+# URL Standard, basic URL parser: strip leading and trailing C0 control or
+# space (U+0000 to U+0020), then remove all ASCII tab or newline (U+0009,
+# U+000A, U+000D). Nothing else is stripped: U+00A0 stays.
+_C0_CONTROL_OR_SPACE = "".join(chr(c) for c in range(0x21))
+
+
+def url_strip(value):
+    return re.sub(r"[\t\n\r]", "", value.strip(_C0_CONTROL_OR_SPACE))
+
+
 def classify_url(value):
     """Classify a URL by kind only. Returns None for a relative path."""
-    s = re.sub(r"[\t\n\r]", "", value.strip()).lower()
+    s = url_strip(value).lower()
     if s.startswith(("//", "\\\\", "/\\", "\\/")):
         return "a protocol-relative // URL"
     m = re.match(r"([a-z][a-z0-9+.\-]*):", s)
@@ -283,7 +321,7 @@ def classify_url(value):
 
 def resolve_relative(html_path, value):
     """Resolve a relative URL against an HTML file. Returns (path, escapes)."""
-    v = value.strip().replace("\\", "/")
+    v = url_strip(value).replace("\\", "/")
     v = re.split(r"[?#]", v, maxsplit=1)[0]
     v = unquote(v)
     base = posixpath.dirname(html_path)
@@ -336,15 +374,15 @@ class FolderSource(object):
             full = os.path.join(self.root, rel) if rel else self.root
             try:
                 listing = sorted(os.scandir(full), key=lambda d: d.name, reverse=True)
-            except OSError:
-                report.warn("Unreadable folder", rel or ".", "The folder could not be listed, so nothing inside it was checked.", "Check its permissions and run again.")
+            except OSError as exc:
+                report.unreadable(rel or ".", "the folder could not be listed (%s), so the pages in it are unknown" % type(exc).__name__)
                 continue
             for de in listing:
                 relp = de.name if not rel else rel + "/" + de.name
                 try:
                     st = de.stat(follow_symlinks=False)
-                except OSError:
-                    report.warn("Unreadable entry", relp, "The entry could not be read.", "Check its permissions and run again.")
+                except OSError as exc:
+                    report.unreadable(relp, "the entry could not be read (%s)" % type(exc).__name__)
                     continue
                 if stat.S_ISLNK(st.st_mode):
                     entries.append(Entry(relp, "symlink"))
@@ -371,9 +409,12 @@ class ZipSource(object):
     is_zip = True
 
     def __init__(self, path):
+        # zipfile raises more than BadZipFile on a damaged central directory:
+        # UnicodeDecodeError for a name flagged UTF-8 that is not, and
+        # NotImplementedError for a "version needed" it does not support.
         try:
             self.zf = zipfile.ZipFile(path)
-        except (zipfile.BadZipFile, OSError) as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure to open means the archive is unreadable
             raise Refused("Not a readable zip archive (%s)." % type(exc).__name__)
         self.zip_size = os.path.getsize(path)
         # Every entry in the central directory: files, folders, links, left-out files.
@@ -421,7 +462,12 @@ class Report(object):
         self.warnings = []
         self.left_out = []
         self.not_checked = list(NOT_CHECKED_ALWAYS)
+        self.unread = []
         self.stats = {}
+
+    def unreadable(self, path, reason):
+        """A page, platform.json or folder that could not be read: no verdict is given."""
+        self.unread.append({"path": safe(path), "reason": reason})
 
     @staticmethod
     def _item(rule, path, why, fix):
@@ -442,7 +488,87 @@ class Report(object):
 # ---------------------------------------------------------------------------
 
 
+# HTML Standard, comment states. Right after "<!--", ">" or "->" closes an empty
+# comment ("<!-->" and "<!--->", abrupt-closing-of-empty-comment). Otherwise
+# the comment ends at the first "-->" or "--!>". Older Python versions read
+# "<!-->" as the start of a comment running to the next "-->" and do not accept
+# "--!>", which hides whatever follows; the parser below applies these rules
+# on every version, as current html.parser does.
+_COMMENT_ABRUPT_CLOSE = re.compile(r"-?>")
+_COMMENT_CLOSE = re.compile(r"--!?>")
+
+# HTML Standard, end tag open state onward: inside a text-only element, an end
+# tag with the element's name runs to the first ">" outside a quoted attribute
+# value, whatever attributes or "/" it carries. Older Python versions treat
+# "</script x>" or "</script/>" there as text. The same pattern as current
+# html.parser's locatetagend, without the leading tag name (already matched).
+_END_TAG_REST = re.compile(r"""
+  [\t\n\r\f /]*
+  (?:(?<=['"\t\n\r\f /])[^\t\n\r\f />][^\t\n\r\f /=>]*
+    (?:[\t\n\r\f ]*=[\t\n\r\f ]*
+      (?:'[^']*'
+        |"[^"]*"
+        |(?!['"])[^>\t\n\r\f ]*
+       )
+     )?
+    [\t\n\r\f /]*
+   )*
+   >?
+""", re.VERBOSE)
+
+
+# HTML Standard, "Parsing HTML documents": the contents of these elements are
+# text, not markup (script data, RAWTEXT, RCDATA and PLAINTEXT). Older Python
+# versions treat only script and style that way, so a <script> inside <title>
+# counted there and not on newer versions. The parser below applies the same
+# list on every version.
+TEXT_CONTENT_ELEMENTS = ("script", "style", "xmp", "iframe", "noembed", "noframes", "title", "textarea", "plaintext")
+
+
 class BuildHTMLParser(HTMLParser):
+    CDATA_CONTENT_ELEMENTS = TEXT_CONTENT_ELEMENTS
+    RCDATA_CONTENT_ELEMENTS = ()
+
+    def set_cdata_mode(self, elem, **_ignored):
+        # The same end-tag rule as current html.parser, on every version: the
+        # contents end at "</name" followed by whitespace, "/" or ">", and
+        # <plaintext> never ends. Character references in the contents are not
+        # decoded, which no check here depends on.
+        self.cdata_elem = elem.lower()
+        self._escapable = False
+        if self.cdata_elem == "plaintext":
+            self.interesting = re.compile(r"\Z")
+        else:
+            self.interesting = re.compile(r"</%s(?=[\t\n\r\f />])" % self.cdata_elem, re.IGNORECASE | re.ASCII)
+
+    def parse_comment(self, i, report=True):
+        rawdata = self.rawdata
+        start = i + 4  # after "<!--"
+        m = _COMMENT_ABRUPT_CLOSE.match(rawdata, start)
+        if m:
+            if report:
+                self.handle_comment("")
+            return m.end()
+        m = _COMMENT_CLOSE.search(rawdata, start)
+        if not m:
+            return -1
+        if report:
+            self.handle_comment(rawdata[start:m.start()])
+        return m.end()
+
+    def parse_endtag(self, i):
+        if self.cdata_elem is None:
+            return HTMLParser.parse_endtag(self, i)
+        # In a text-only element, "interesting" only stops at "</name" followed
+        # by whitespace, "/" or ">", so this is that element's end tag.
+        rawdata = self.rawdata
+        m = _END_TAG_REST.match(rawdata, i + 2 + len(self.cdata_elem))
+        if rawdata[m.end() - 1:m.end()] != ">":
+            return -1
+        self.handle_endtag(self.cdata_elem)
+        self.clear_cdata_mode()
+        return m.end()
+
     def __init__(self):
         HTMLParser.__init__(self, convert_charrefs=True)
         self.head_count = 0
@@ -452,8 +578,8 @@ class BuildHTMLParser(HTMLParser):
         self.src_with_body = 0
         self.script_srcs = []
         self.frames = []
+        self.base_hrefs = []
         self.event_attrs = []
-        self.event_lookalikes = []
         self.js_urls = []
         self.js_urls_other = []
         self._in_src_script = False
@@ -464,8 +590,6 @@ class BuildHTMLParser(HTMLParser):
             first.setdefault(name, value)
             if name in EVENT_HANDLER_ATTRS:
                 self.event_attrs.append((tag, name))
-            elif re.fullmatch(r"on[a-z][a-z0-9_\-]*", name):
-                self.event_lookalikes.append((tag, name))
             if value and classify_url(value) == "a javascript: URL":
                 if name in JS_URL_ATTRS_ANY_ELEMENT or (tag, name) in JS_URL_ELEMENT_ATTRS:
                     self.js_urls.append((tag, name))
@@ -489,6 +613,8 @@ class BuildHTMLParser(HTMLParser):
                     self.unclear_scripts += 1
         elif tag in FRAME_TAGS:
             self.frames.append((tag, first.get("src"), "srcdoc" in first))
+        elif tag == "base" and first.get("href"):
+            self.base_hrefs.append(first["href"])
 
     def handle_endtag(self, tag):
         if tag == "script":
@@ -505,11 +631,14 @@ class BuildHTMLParser(HTMLParser):
         SKILL.md: "An unterminated comment, tag, script element, CDATA section
         or declaration (`<!...`, `<?...`) is refused rather than guessed at."
         Without close(), html.parser keeps an unfinished construct in rawdata,
-        the same way on Python 3.8 and 3.15 (the oldest supported and the
-        newest checked).
+        the same way on every version from Python 3.8 on.
         """
-        if getattr(self, "cdata_elem", None) == "script":
+        elem = getattr(self, "cdata_elem", None)
+        if elem == "script":
             return "script element"
+        if elem is not None:
+            # Inside another text-only element: see unclosed_text_element().
+            return None
         rest = self.rawdata
         if rest.startswith("<!--"):
             return "comment"
@@ -521,6 +650,17 @@ class BuildHTMLParser(HTMLParser):
             return "tag"
         return None
 
+    def unclosed_text_element(self):
+        """A text-only element other than script left open at the end, or None.
+
+        The documentation's list of refused constructs does not name these, and
+        <plaintext> has no end tag at all.
+        """
+        elem = getattr(self, "cdata_elem", None)
+        if elem in (None, "script", "plaintext"):
+            return None
+        return elem
+
 
 def decode(data):
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -528,14 +668,28 @@ def decode(data):
     return data.decode("utf-8", "replace")
 
 
-def scan_html(source, entry, is_entry, files_by_path, report):
+def read_whole(source, entry, cap, report):
+    """Read a page or platform.json to its end, or record why it could not be.
+
+    Reading one byte past the cap makes zipfile reach the end of the entry,
+    which is where it checks the CRC. Returns the bytes, or None when unread.
+    """
+    if entry.encrypted:
+        report.unreadable(entry.path, "it is encrypted in the zip")
+        return None
     try:
-        text = decode(source.read(entry, _HTML_BYTES))
-    except Exception as exc:  # noqa: BLE001 - any read failure is reported, not raised
-        report.warn("Unreadable HTML", entry.path, "The file could not be read (%s), so its scripts and attributes were not checked." % type(exc).__name__, "Check it and run again.")
+        return source.read(entry, cap + 1)
+    except Exception as exc:  # noqa: BLE001 - bad CRC, unsupported compression, permissions, ...
+        report.unreadable(entry.path, "it could not be read (%s)" % type(exc).__name__)
+        return None
+
+
+def scan_html(source, entry, is_entry, files_by_path, report):
+    data = read_whole(source, entry, _HTML_BYTES, report)
+    if data is None:
         return None
     p = BuildHTMLParser()
-    p.feed(text)
+    p.feed(decode(data))
     path = entry.path
 
     if is_entry:
@@ -561,6 +715,14 @@ def scan_html(source, entry, is_entry, files_by_path, report):
                 path,
                 "An unterminated %s runs to the end of the file; the platform refuses this rather than guess." % left_open,
                 "Close the %s." % left_open,
+            )
+        open_elem = p.unclosed_text_element()
+        if open_elem:
+            report.warn(
+                "Unclosed <%s>" % open_elem,
+                path,
+                "A <%s> is never closed, so everything after it is read as its text. The documentation's list of refused constructs does not name this." % open_elem,
+                "Close the <%s> element." % open_elem,
             )
     if p.inline_scripts:
         report.fail(
@@ -590,13 +752,6 @@ def scan_html(source, entry, is_entry, files_by_path, report):
             "<%s> has an %s attribute; script in an attribute is refused." % (safe_name(tag), safe_name(name)),
             "Attach the handler from a .js file with addEventListener.",
         )
-    for tag, name in p.event_lookalikes:
-        report.warn(
-            "Attribute that looks like an event handler",
-            path,
-            "<%s> has an %s attribute; the name starts with on but is not on the documentation's list of refused names, so it does not get the upload refused. If it is meant as a handler, the policy will not run it." % (safe_name(tag), safe_name(name)),
-            "If it is meant as a handler, attach the behaviour from a .js file with addEventListener.",
-        )
     for tag, name in p.js_urls:
         report.fail(
             "No javascript: URLs",
@@ -611,8 +766,24 @@ def scan_html(source, entry, is_entry, files_by_path, report):
             "<%s %s> is a javascript: URL; the policy blocks it, though the documentation does not list this attribute on this element as refused." % (safe_name(tag), safe_name(name)),
             "Remove it and do the work from a .js file.",
         )
+    for href in p.base_hrefs:
+        if not url_strip(href):
+            continue
+        kind = classify_url(href)
+        if kind:
+            why = "A <base href> is %s, not a relative path inside the build." % kind
+        elif resolve_relative(path, href)[1]:
+            why = "A <base href> climbs above the build root with .."
+        else:
+            continue
+        report.warn(
+            "<base href> outside the build",
+            path,
+            why + " Relative script and asset URLs in this page would then resolve somewhere else, and the documented policy allows scripts only from the build's own files.",
+            "Remove the <base> element, or point it at a folder inside the build by relative path.",
+        )
     for src in p.script_srcs:
-        if not src.strip():
+        if not url_strip(src):
             continue
         kind = classify_url(src)
         if kind in ("a protocol-relative // URL", "a data: URL", "a blob: URL", "an absolute URL", "a URL with a scheme", "a javascript: URL"):
@@ -636,7 +807,7 @@ def scan_html(source, entry, is_entry, files_by_path, report):
             elif target not in files_by_path:
                 report.warn("<script src> not found", path, "A <script src> points at a file that is not in the build.", "Add the file or fix the path.")
     for tag, src, has_srcdoc in p.frames:
-        if src is None or not src.strip():
+        if src is None or not url_strip(src):
             if has_srcdoc:
                 report.warn("<%s> without a build page" % tag, path, "An <%s> uses srcdoc instead of loading a page from the build by relative path." % tag, "Put the page in the build and load it with a relative src.")
             continue
@@ -674,8 +845,14 @@ def check_manifest(source, entry, report):
     if entry.size == 0:
         report.fail(rule, entry.path, "It is empty; a platform.json of zero bytes is rejected.", "Leave the file out instead.")
         return
+    raw = read_whole(source, entry, _MANIFEST_BYTES, report)
+    if raw is None:
+        return
+    if len(raw) > _MANIFEST_BYTES:
+        report.fail(rule, entry.path, "It is over %d KiB (%s bytes)." % (MANIFEST_MAX_KIB, format(_MANIFEST_BYTES, ",")), "Trim it to the documented keys.")
+        return
     try:
-        data = json.loads(source.read(entry, _MANIFEST_BYTES).decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
     except Exception:  # noqa: BLE001 - any parse failure is a finding
         report.fail(rule, entry.path, "It is not valid UTF-8 JSON; a value in the wrong shape rejects the whole manifest.", "Make it a valid JSON object.")
         return
@@ -729,6 +906,49 @@ def check_manifest(source, entry, report):
 # ---------------------------------------------------------------------------
 
 
+def climbs_out(parts):
+    """True when a path's components go above the archive root at any point."""
+    depth = 0
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            depth -= 1
+            if depth < 0:
+                return True
+        else:
+            depth += 1
+    return False
+
+
+def add_parent_dirs(path, dirs):
+    """Add the folders a path implies, up to the length limit, longest first.
+
+    Stops at the first folder already known, since its parents are known too.
+    """
+    j = path.rfind("/", 0, MAX_PATH_CHARS + 1)
+    while j > 0:
+        d = path[:j]
+        if d in dirs:
+            return
+        dirs.add(d)
+        j = path.rfind("/", 0, j)
+
+
+def name_problems(name):
+    """The name rules one path component breaks, as (rule, why, fix)."""
+    out = []
+    if len(name) > MAX_NAME_CHARS:
+        out.append(("Name length", "A name is %d characters, over %d." % (len(name), MAX_NAME_CHARS), "Shorten the name."))
+    if any(unicodedata.category(ch) == "Cc" for ch in name):
+        out.append(("No control characters in names", "The name contains a control character.", "Rename it."))
+    if name not in (".", "..") and name.endswith((" ", ".")):
+        out.append(("No names ending in a space or a dot", "The name ends in a space or a dot.", "Rename it."))
+    if name.split(".", 1)[0].rstrip(" ").upper() in WINDOWS_RESERVED:
+        out.append(("No Windows reserved names", "The name is a Windows reserved name.", "Rename it, for example con.js to console.js."))
+    return out
+
+
 def check_paths(entries, report):
     """Structural rules on every entry, served or not."""
     seen = {}
@@ -737,14 +957,20 @@ def check_paths(entries, report):
         if e.kind == "symlink":
             report.fail("No symlinks or hard links", raw, "This entry is a symlink; the script did not follow it.", "Replace it with a copy of the real file.")
         if e.hardlink:
-            report.fail("No symlinks or hard links", raw, "This file is a hard link (it has more than one link).", "Replace it with an independent copy.")
+            # SKILL.md rejects "Symlinks and hard links" in the archive. A hard link in a
+            # folder normally becomes an ordinary copy when the folder is zipped.
+            report.warn("Hard link in the folder", raw, "This file has more than one link. A zip tool normally stores it as an ordinary copy, but the documentation rejects hard links in the archive.", "Run this on the zip you will upload to check what it holds.")
         if e.kind == "other":
             report.warn("Not a regular file", raw, "This is a device, pipe or socket; the documentation does not cover it.", "Remove it from the build.")
         if raw.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", raw):
             report.fail("No absolute paths", raw, "The entry has an absolute path.", "Zip from inside the build folder with relative paths.")
         parts = raw.split("/")
         if ".." in parts:
-            report.fail("No paths climbing out with ..", raw, "The path contains a .. component.", "Zip from inside the build folder with relative paths.")
+            # SKILL.md: "Absolute paths and paths that climb out of the archive with `..`."
+            if climbs_out(parts):
+                report.fail("No paths climbing out with ..", raw, "The path climbs above the archive root with ..", "Zip from inside the build folder with relative paths.")
+            else:
+                report.warn("A .. component inside the archive", raw, "The path contains a .. component but stays inside the archive; the documentation rejects only paths that climb out with ..", "Rename it to the path it resolves to.")
         elif ".." in re.split(r"[\\/]", raw):
             report.warn("Backslash .. in a path", raw, "The path contains ..\\; the documentation does not say whether backslash is a separator.", "Rename it.")
         key = e.path
@@ -753,28 +979,36 @@ def check_paths(entries, report):
         else:
             seen[key] = raw
 
-    files = set(e.path for e in entries if e.kind != "dir")
-    dirs = set()
+    # Paths within the length limit, and every folder they imply. A path over
+    # the limit gets one finding for its length; its folders past the limit are
+    # not expanded one prefix at a time, which is quadratic on a deep path.
+    files, dirs, long_paths = set(), set(), set()
     for e in entries:
-        parts = e.path.split("/")
-        for i in range(1, len(parts) if e.kind != "dir" else len(parts) + 1):
-            dirs.add("/".join(parts[:i]))
+        p = e.path
+        if not p:
+            continue
+        if len(p) > MAX_PATH_CHARS:
+            long_paths.add(p)
+        else:
+            (dirs if e.kind == "dir" else files).add(p)
+        add_parent_dirs(p, dirs)
     for f in sorted(files & dirs):
         report.fail("No two entries resolving to the same path", f, "This is both a file and a folder.", "Rename one of them.")
 
-    all_paths = set(p for p in files | dirs if p)
+    all_paths = files | dirs
     for p in sorted(all_paths):
-        name = p.rsplit("/", 1)[-1]
-        if len(p) > MAX_PATH_CHARS:
-            report.fail("Path length", p, "The path is %d characters, over %d." % (len(p), MAX_PATH_CHARS), "Shorten the folder or file names.")
-        if len(name) > MAX_NAME_CHARS:
-            report.fail("Name length", p, "A name is %d characters, over %d." % (len(name), MAX_NAME_CHARS), "Shorten the name.")
-        if any(unicodedata.category(ch) == "Cc" for ch in name):
-            report.fail("No control characters in names", p, "The name contains a control character.", "Rename it.")
-        if name not in (".", "..") and name.endswith((" ", ".")):
-            report.fail("No names ending in a space or a dot", p, "The name ends in a space or a dot.", "Rename it.")
-        if name.split(".", 1)[0].rstrip(" ").upper() in WINDOWS_RESERVED:
-            report.fail("No Windows reserved names", p, "The name is a Windows reserved name.", "Rename it, for example con.js to console.js.")
+        for rule, why, fix in name_problems(p.rsplit("/", 1)[-1]):
+            report.fail(rule, p, why, fix)
+    for p in sorted(long_paths):
+        report.fail("Path length", p, "The path is %d characters, over %d." % (len(p), MAX_PATH_CHARS), "Shorten the folder or file names.")
+        # Names within the limit were checked above as folders; check the rest,
+        # one finding per rule for this path.
+        seen_rules = set()
+        for name in p[p.rfind("/", 0, MAX_PATH_CHARS + 1) + 1:].split("/"):
+            for rule, why, fix in name_problems(name):
+                if rule not in seen_rules:
+                    seen_rules.add(rule)
+                    report.fail(rule, p, why, fix)
 
     groups = {}
     for p in all_paths:
@@ -868,7 +1102,7 @@ def check_limits(source, served, left, report):
             ratio = (e.size / e.csize) if e.csize else float("inf")
             if ratio > MAX_COMPRESSION_RATIO:
                 (report.fail if is_served else report.warn)(
-                    "No file compressed beyond %d:1" % MAX_COMPRESSION_RATIO, e.path, "Compressed about %s:1." % ("inf" if e.csize == 0 else "%d" % ratio) + ("" if is_served else " It is left out; the documentation does not say whether the limit still applies."), "Trim the empty space from the file, or store it uncompressed.")
+                    "No file compressed beyond %d:1" % MAX_COMPRESSION_RATIO, e.path, "Compressed about %s:1." % ("inf" if e.csize == 0 else "%.1f" % ratio) + ("" if is_served else " It is left out; the documentation does not say whether the limit still applies."), "Trim the empty space from the file, or store it uncompressed.")
 
     if source.is_zip:
         z = source.zip_size
@@ -909,11 +1143,15 @@ def check_entry_location(entries, files_by_path, report):
 def scan_references(source, served, left, report):
     names = {}
     for e in left:
-        if not is_silent_leftover(e.path):
-            names.setdefault(e.path.rsplit("/", 1)[-1], e.path)
+        base = e.path.rsplit("/", 1)[-1]
+        if not is_silent_leftover(e.path) and "." in base.strip("."):
+            names.setdefault(base, e.path)
     if not names:
         return
-    token = re.compile(r"[\w.\-]+\.[A-Za-z0-9]+")
+    # Maximal runs of name characters. A character class with nothing after it
+    # never backtracks, so this is linear in the text, unlike a pattern that
+    # must end in ".ext" (quadratic on a long run with no dot).
+    token = re.compile(r"[\w.\-]+")
     for e in served:
         if extension(e.path).lower() not in REFERENCE_SCAN_EXTENSIONS or e.encrypted:
             continue
@@ -921,7 +1159,16 @@ def scan_references(source, served, left, report):
             text = decode(source.read(e, TEXT_READ_CAP))
         except Exception:  # noqa: BLE001 - skip unreadable files here; HTML ones are reported elsewhere
             continue
-        hits = sorted(set(t for t in token.findall(text) if t in names))
+        hits = set()
+        for m in token.finditer(text):
+            t = m.group()
+            if t in names:
+                hits.add(t)
+            else:
+                t = t.rstrip(".-")
+                if t in names:
+                    hits.add(t)
+        hits = sorted(hits)
         for hit in hits:
             report.warn(
                 "Reference to a left-out file",
@@ -953,7 +1200,10 @@ def run(target, force):
     for e in entries:
         if e.kind == "file":
             files_by_path.setdefault(e.path, e)
-    if not any(p.rsplit("/", 1)[-1] == "index.html" for p in files_by_path) and not force:
+    # A zip with no index.html is still a build someone would upload, and it is
+    # rejected: the "index.html at the archive root" finding says so. A folder
+    # with none is more likely the wrong folder, so it is refused instead.
+    if not source.is_zip and not any(p.rsplit("/", 1)[-1] == "index.html" for p in files_by_path) and not force:
         raise Refused(
             "There is no index.html anywhere in it. Point the script at the exported build, "
             "or pass --force to check it anyway."
@@ -968,15 +1218,15 @@ def run(target, force):
     for e in served:
         if extension(e.path).lower() not in HTML_EXTENSIONS or e.size > _HTML_BYTES:
             continue
-        if e.encrypted:
-            report.warn("Encrypted entry", e.path, "The file is encrypted in the zip, so it was not checked.", "Upload an unencrypted zip.")
-            continue
         scan_html(source, e, e is entry_doc, files_by_path, report)
     scan_references(source, served, left, report)
 
     manifest = files_by_path.get("platform.json")
-    if manifest is not None and not manifest.encrypted:
+    if manifest is not None:
         check_manifest(source, manifest, report)
+
+    if report.unread:
+        raise Unread(report.unread)
 
     if source.is_zip:
         report.not_checked.append("A NUL character in a zip entry name (Python's zipfile cuts the name there).")
@@ -1071,25 +1321,50 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="check_build.py",
         description="Check a spiced.gg web build (a folder or a zip) against the documented upload rules. Reads files only.",
+        epilog=EXIT_CODES_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("path", help="the exported build folder or the zip you will upload")
     ap.add_argument("--json", action="store_true", help="print the result as JSON")
-    ap.add_argument("--force", action="store_true", help="check even if it looks like a project folder or has no index.html")
+    ap.add_argument("--force", action="store_true", help="check even if it looks like a project folder, or is a folder with no index.html")
     args = ap.parse_args(argv)
 
+    # Exit 1 means WOULD BE REJECTED and nothing else, so anything unexpected
+    # is reported in one line (valid JSON under --json) with exit 3, never as a
+    # traceback. The exception's text is not printed: it can quote file names
+    # or contents from the build.
+    try:
+        return check_and_print(args)
+    except Exception as exc:  # noqa: BLE001 - see above
+        message = "Internal error in check_build.py (%s); no verdict was given." % type(exc).__name__
+        if args.json:
+            print(json.dumps({"error": True, "message": message, "rules_source": RULES_SOURCE}))
+        else:
+            print(message, file=sys.stderr)
+        return EXIT_ERROR
+
+
+def check_and_print(args):
     try:
         report = run(args.path, args.force)
     except Refused as exc:
         if args.json:
-            print(json.dumps({"refused": True, "message": str(exc), "rules_source": RULES_SOURCE}, indent=2))
+            out = {"refused": True, "message": str(exc), "rules_source": RULES_SOURCE}
+            if isinstance(exc, Unread):
+                out["unread"] = exc.unread
+            print(json.dumps(out, indent=2))
         else:
             print("Refused to check: %s" % exc, file=sys.stderr)
         return EXIT_REFUSED
 
+    # Build the whole output first, so an error part way leaves nothing half printed.
     if args.json:
-        print(json.dumps(as_json(args.path, report), indent=2))
+        text = json.dumps(as_json(args.path, report), indent=2) + "\n"
     else:
-        print_text(args.path, report, sys.stdout)
+        buf = io.StringIO()
+        print_text(args.path, report, buf)
+        text = buf.getvalue()
+    sys.stdout.write(text)
     return EXIT_FAIL if report.findings else EXIT_PASS
 
 

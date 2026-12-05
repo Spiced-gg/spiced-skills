@@ -9,16 +9,22 @@ permissions:
   contents: read
 
 jobs:
+  # html.parser differs between Python releases, so the suite runs on the
+  # current release and on 3.12 as well as on 3.8 below.
   test:
-    name: test (current Python)
+    name: test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.x", "3.12"]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.x"
+          python-version: ${{ matrix.python-version }}
       - run: python3 --version && python3 -m unittest -v
 
   # setup-python has no 3.8 build for the current ubuntu-latest image, so the
