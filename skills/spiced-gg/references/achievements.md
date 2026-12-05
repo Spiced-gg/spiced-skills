@@ -2,8 +2,8 @@
 
 Declare them on the **Achievements** tab of your game in the developer console:
 a name, a description, a key, and whether it stays hidden until earned. Up to
-50 per game. Submit each one for review; it goes live once a moderator
-approves it, and its key is fixed from then on.
+50 per game. Submit each one and it goes live, unless the copy check flags
+its wording, which sends it to a moderator. Its key is fixed once created.
 
 Call `unlockAchievement` with the key when the moment happens:
 

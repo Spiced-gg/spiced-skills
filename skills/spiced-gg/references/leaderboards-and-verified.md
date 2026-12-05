@@ -72,7 +72,7 @@ loudly:
 - **At most 60 submissions per player per game per hour**, counted across
   all of that player's sessions, and a refused score counts too. Past that the
   call fails with 429. A per-frame submitter hits this in a second.
-- **A score from a session younger than 10 seconds is flagged**, and a flagged
+- **A score from a session younger than 10 seconds is rejected**, and a rejected
   entry is stored but kept off the public board. If your rounds are genuinely
   shorter than that, your board will look empty while every submission returns
   success.

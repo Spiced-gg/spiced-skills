@@ -1,5 +1,12 @@
 ## The SDK
 
+Contents:
+
+  - Errors
+  - Signed-out players
+  - The player id
+- Playtest builds
+
 Everything from here down is optional. A game that never touches
 `window.spiced` is a complete game on this platform; the SDK is how a game
 opts into player identity, saves, leaderboards, analytics events and remote
@@ -16,7 +23,7 @@ replaced by it. Every check that matters happens on the server.
 | Member | Description |
 | --- | --- |
 | `version` | The SDK version number, currently 1. |
-| `ready()` | Promise resolving to `true` once the handshake settles, signed in or not. |
+| `ready()` | Promise resolving to `true` once the handshake settles, signed in or not. Every call that talks to the platform waits for the handshake itself, so awaiting `ready()` first is optional. |
 | `isSignedIn()` | Promise resolving to `true` when a signed-in player is behind the session. |
 | `getUser()` | Promise for `{ id, displayName, avatarUrl? }`. Rejects when the player is signed out. |
 | `track(name, attributes)` | Records a play event. Fire-and-forget; resolves either way. |
@@ -87,3 +94,35 @@ The `id` from `getUser()` is scoped to this game specifically. It is not an
 account identifier, the same person playing a different game gets a different id
 there, and it cannot be resolved to an email address or any other account
 detail.
+
+## Playtest builds
+
+A playtest build (a beta) is your unreleased game, open to a limited audience
+until a date you choose. There is no separate upload: it plays the listing's
+current build and uses your account's bandwidth pool.
+
+Open one by ticking **is a beta** when you create the listing, or in the
+**Beta** section of the game's **Listing** tab. The listing must not be
+published yet. Pick a closing date between 1 hour and 90 days away; you can move it
+later. One playtest per developer account at a time. Publishing the game ends
+it.
+
+Who can play:
+
+- Spiced Plus members, from the Beta Zone.
+- Developers running a playtest of their own.
+- Testers you invite. **Create an invite** on the Listing tab gives a code and
+  a link for one person, who needs a free Spiced account but not Plus. The code
+  is shown once and expires after 30 days if unused. Up to 50 invites may
+  be outstanding per game. Invited testers are emailed when a new build goes
+  live, at most once a day.
+
+After a short time playing, a tester can send feedback from the play page: what
+broke, where they stopped, whether they would pay for it, and an optional note
+of up to 2,000 characters. One per session, within 7 days of playing. You read
+it on the game's **Feedback** tab, each note beside the time that tester
+actually played, measured by the platform. Testers are not named.
+
+A playtest has no leaderboard and does not affect ratings, votes or charts. Its
+saves never reach the released game's; see "Signed-out players" for what
+each SDK call does in a playtest session.
