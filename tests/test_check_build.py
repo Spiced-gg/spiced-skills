@@ -3,12 +3,14 @@
 import importlib.util
 import json
 import os
+import random
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 import warnings
+from unittest import mock
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,6 +43,34 @@ def with_index(body_line, head=INDEX_HEAD):
     files = dict(CLEAN)
     files["index.html"] = head + INDEX_BODY + body_line + INDEX_TAIL
     return files
+
+
+def padded_manifest(size):
+    """A valid platform.json of exactly `size` bytes, padded with JSON whitespace.
+
+    The padding mixes all four whitespace characters so it does not compress
+    beyond 200:1 in a zip.
+    """
+    body = '{"engine": "Fixture Engine"}'
+    rng = random.Random(size)
+    return body + "".join(rng.choice(" \t\r\n") for _ in range(size - len(body)))
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("check_build_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def published_handler_names():
+    """The names in the fenced block after "These are the names refused:" in SKILL.md."""
+    with open(SKILL_MD, encoding="utf-8") as fh:
+        text = fh.read()
+    m = re.search(r"These are the names refused:\s*```\n(.*?)```", text, re.S)
+    if m is None:
+        raise AssertionError("SKILL.md has no published list of refused event-handler names")
+    return set(m.group(1).split())
 
 
 def write_tree(root, files):
@@ -288,6 +318,66 @@ class Rejections(Base):
         files["fixture-empty.bin"] = b"\x00" * (2 * 1024 * 1024)
         self.assert_only_rule(self.zip(files), "No file compressed beyond 200:1")
 
+    def test_body_before_head(self):
+        files = dict(CLEAN)
+        files["index.html"] = '<!doctype html><html lang="en">' + INDEX_BODY + '<head><title>Fixture late head</title></head>\n' + INDEX_TAIL
+        self.both(files, "Entry document <head> must come before <body>")
+
+    def test_unterminated_cdata_and_declarations(self):
+        for tail, kind in (
+            ("<![CDATA[ fixture cdata never closed\n", "CDATA section"),
+            ("<!fixture-declaration never closed\n", "declaration"),
+            ("<?fixture-instruction never closed\n", "declaration"),
+        ):
+            with self.subTest(kind=kind, tail=tail[:3]):
+                files = dict(CLEAN)
+                files["index.html"] = INDEX_HEAD + INDEX_BODY + INDEX_TAIL + tail
+                data = self.both(files, "Entry document must parse unambiguously")
+                self.assertIn(kind, data[0]["findings"][0]["why"])
+
+    def test_javascript_url_documented_attributes(self):
+        for line in (
+            '<svg><a xlink:href="javascript:fixtureGo()"><text>Fixture</text></a></svg>\n',
+            '<form><button formaction="javascript:fixtureSend()">Fixture send</button></form>\n',
+            '<iframe src="javascript:fixtureFrame()" title="fixture js frame"></iframe>\n',
+            '<frameset><frame src="javascript:fixtureFrame()"></frameset>\n',
+            '<embed src="javascript:fixtureEmbed()">\n',
+            '<object data="javascript:fixtureObject()"></object>\n',
+        ):
+            with self.subTest(line=line[:12]):
+                self.both(with_index(line), "No javascript: URLs")
+
+    def test_manifest_zero_bytes(self):
+        files = dict(CLEAN)
+        files["platform.json"] = ""
+        data = self.both(files, "platform.json uses only documented keys and shapes")
+        self.assertIn("zero bytes", data[0]["findings"][0]["why"])
+        self.assertIn("Leave the file out", data[0]["findings"][0]["fix"])
+
+    def test_manifest_one_byte_over_16_kib(self):
+        files = dict(CLEAN)
+        files["platform.json"] = padded_manifest(16 * 1024 + 1)
+        self.both(files, "platform.json uses only documented keys and shapes")
+
+    def test_manifest_retired_keys(self):
+        for key, value in (("connect", ["https://api.example.com"]), ("entry", "index.html")):
+            with self.subTest(key=key):
+                files = dict(CLEAN)
+                files["platform.json"] = json.dumps({"engine": "Fixture Engine", key: value}) + "\n"
+                data = self.both(files, "platform.json uses only documented keys and shapes")
+                findings = data[0]["findings"]
+                self.assertEqual(len(findings), 1, json.dumps(findings, indent=2))
+                self.assertIn("rejected by name", findings[0]["why"])
+                self.assertIn("put index.html at the archive root", findings[0]["fix"])
+                self.assertIn("list backend origins on the listing's edit page", findings[0]["fix"])
+
+    def test_manifest_viewport_out_of_range(self):
+        for key, value in (("min_width", 0), ("min_width", -1), ("min_width", 7681), ("min_height", 0), ("min_height", 4321)):
+            with self.subTest(key=key, value=value):
+                files = dict(CLEAN)
+                files["platform.json"] = json.dumps({key: value}) + "\n"
+                self.both(files, "platform.json uses only documented keys and shapes")
+
 
 class EventHandlers(Base):
     LOOKALIKE = "Attribute that looks like an event handler"
@@ -304,8 +394,9 @@ class EventHandlers(Base):
             self.assertEqual(data["findings"], [])
             self.assertEqual(text.splitlines()[0], PASS)
 
-    def test_spec_handlers_fail(self):
-        for name in ("onclick", "onload", "ontoggle"):
+    def test_listed_handlers_fail(self):
+        # onclick, onload and ontoggle were already refused; the rest are new on the published list.
+        for name in ("onclick", "onload", "ontoggle", "onpointerdown", "ontouchstart", "onanimationend", "onfullscreenchange", "onselectstart"):
             with self.subTest(name=name):
                 data = self.both(with_index('<div %s="fixtureGo()">Fixture</div>\n' % name), "No event-handler attributes")
                 self.assertIn(name, data[0]["findings"][0]["why"])
@@ -317,18 +408,35 @@ class EventHandlers(Base):
             hits = [w for w in data["warnings"] if w["rule"] == self.LOOKALIKE]
             self.assertEqual(len(hits), 1, json.dumps(data["warnings"], indent=2))
             self.assertIn("onfoo", hits[0]["why"])
-            self.assertIn("HTML Standard", hits[0]["why"])
+            self.assertIn("list of refused names", hits[0]["why"])
+
+    def test_unlisted_standard_handler_warns(self):
+        # Defined by the HTML Standard but not on the published list, so not a rejection.
+        for name in ("oncommand", "onpagereveal"):
+            with self.subTest(name=name):
+                for code, data, text in self.results(with_index('<div %s="fixtureGo()">Fixture</div>\n' % name)):
+                    self.assertEqual(code, 0, json.dumps(data, indent=2))
+                    self.assertEqual(data["findings"], [])
+                    self.assertIn(self.LOOKALIKE, [w["rule"] for w in data["warnings"]])
 
     def test_event_handler_set(self):
-        spec = importlib.util.spec_from_file_location("check_build_under_test", SCRIPT)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        attrs = module.EVENT_HANDLER_ATTRS
+        attrs = load_module().EVENT_HANDLER_ATTRS
         self.assertIsInstance(attrs, frozenset)
         self.assertIn("onclick", attrs)
         self.assertIn("onload", attrs)
         for name in attrs:
             self.assertTrue(name.startswith("on"), name)
+        for name in ("once", "only", "onboarding"):
+            self.assertNotIn(name, attrs)
+
+    def test_event_handler_set_matches_published_list(self):
+        published = published_handler_names()
+        attrs = load_module().EVENT_HANDLER_ATTRS
+        self.assertEqual(
+            set(attrs),
+            published,
+            "only in check_build.py: %s; only in SKILL.md: %s" % (sorted(set(attrs) - published), sorted(published - set(attrs))),
+        )
 
 
 class LeftOut(Base):
@@ -355,6 +463,141 @@ class LeftOut(Base):
         code, data, _ = self.check(self.folder(files))
         self.assertEqual(code, 0)
         self.assertIn("<iframe> must load a page from the build", [w["rule"] for w in data["warnings"]])
+
+    def test_off_site_frame_is_a_warning(self):
+        files = dict(CLEAN)
+        files["index.html"] = INDEX_HEAD + INDEX_BODY + '<frameset><frame src="https://example.com/fixture-embed"></frameset></body></html>\n'
+        for path in (self.folder(files), self.zip(files)):
+            code, data, _ = self.check(path)
+            self.assertEqual(code, 0, json.dumps(data["findings"]))
+            self.assertIn("<frame> must load a page from the build", [w["rule"] for w in data["warnings"]])
+
+
+class Passing(Base):
+    """The passing side of each rule the documentation changed."""
+
+    def assert_clean(self, files, kinds=("folder", "zip")):
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                path = self.folder(files) if kind == "folder" else self.zip(files)
+                code, data, text = self.check(path)
+                self.assertEqual(code, 0, json.dumps(data, indent=2))
+                self.assertEqual(data["findings"], [])
+                self.assertEqual(text.splitlines()[0], PASS)
+                yield data
+
+    def test_manifest_exactly_16_kib(self):
+        files = dict(CLEAN)
+        files["platform.json"] = padded_manifest(16 * 1024)
+        self.assertEqual(len(files["platform.json"].encode("utf-8")), 16384)
+        for data in self.assert_clean(files):
+            self.assertEqual(data["warnings"], [])
+
+    def test_manifest_viewport_bounds(self):
+        for key, value in (("min_width", 1), ("min_width", 7680), ("min_height", 1), ("min_height", 4320)):
+            with self.subTest(key=key, value=value):
+                files = dict(CLEAN)
+                files["platform.json"] = json.dumps({key: value}) + "\n"
+                list(self.assert_clean(files, kinds=("zip",)))
+
+    def test_once_only_onboarding_do_not_fail(self):
+        list(self.assert_clean(with_index('<div once only onboarding>Fixture words</div>\n')))
+
+    def test_javascript_url_elsewhere_is_a_warning(self):
+        for line in ('<img src="javascript:fixtureImg()" alt="fixture">\n', '<video poster="javascript:fixturePoster()"></video>\n'):
+            with self.subTest(line=line[:8]):
+                for data in self.assert_clean(with_index(line), kinds=("zip",)):
+                    self.assertIn("javascript: URL in another attribute", [w["rule"] for w in data["warnings"]])
+
+    def test_frame_into_the_build(self):
+        files = dict(CLEAN)
+        files["index.html"] = INDEX_HEAD + INDEX_BODY + '<frameset><frame src="./frame.html"></frameset></body></html>\n'
+        for data in self.assert_clean(files):
+            self.assertEqual(data["warnings"], [])
+
+    def test_terminated_cdata_and_declarations(self):
+        files = dict(CLEAN)
+        files["index.html"] = INDEX_HEAD + INDEX_BODY + INDEX_TAIL + "<![CDATA[ fixture cdata closed ]]>\n<?fixture-instruction closed ?>\n<!fixture-declaration closed>\n"
+        list(self.assert_clean(files))
+
+
+class Counts(unittest.TestCase):
+    """Entry count and zip size at their limits. Separate from Base to run the CLI once per fixture."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_json(self, path):
+        code, out, err = run_cli(path, "--json")
+        return code, json.loads(out)
+
+    @staticmethod
+    def filled(total_files):
+        files = dict(CLEAN)
+        for i in range(total_files - len(CLEAN)):
+            files["fill-%05d.txt" % i] = "f"
+        return files
+
+    def rules(self, data):
+        return sorted(set(f["rule"] for f in data["findings"]))
+
+    def test_zip_exactly_10000_entries_passes(self):
+        p = os.path.join(self.tmp, "b.zip")
+        write_zip(p, self.filled(10000))
+        code, data = self.run_json(p)
+        self.assertEqual(data["stats"]["entries"], 10000)
+        self.assertEqual(code, 0, json.dumps(data["findings"]))
+
+    def test_zip_folder_entry_is_one_over(self):
+        p = os.path.join(self.tmp, "b.zip")
+        write_zip(p, self.filled(10000), extra=[(zipfile.ZipInfo("assets/"), "")])
+        code, data = self.run_json(p)
+        self.assertEqual(data["stats"]["entries"], 10001)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.rules(data), ["At most 10,000 entries"])
+
+    def test_zip_left_out_file_is_one_over(self):
+        p = os.path.join(self.tmp, "b.zip")
+        files = self.filled(10000)
+        files[".DS_Store"] = "fixture leftover"
+        write_zip(p, files)
+        code, data = self.run_json(p)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.rules(data), ["At most 10,000 entries"])
+
+    def test_folder_10000_files_with_a_folder_warns(self):
+        # CLEAN has one subfolder (assets/), so 10,000 files make 10,001 with it.
+        d = os.path.join(self.tmp, "b")
+        write_tree(d, self.filled(10000))
+        code, data = self.run_json(d)
+        self.assertEqual(code, 0, json.dumps(data["findings"]))
+        hits = [w for w in data["warnings"] if w["rule"] == "At most 10,000 entries"]
+        self.assertEqual(len(hits), 1, json.dumps(data["warnings"], indent=2))
+        self.assertIn("writes an entry for each folder", hits[0]["why"])
+
+    def test_folder_10001_files_fails(self):
+        d = os.path.join(self.tmp, "b")
+        write_tree(d, self.filled(10001))
+        code, data = self.run_json(d)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.rules(data), ["At most 10,000 entries"])
+
+    def test_zip_size_boundary(self):
+        module = load_module()
+        p = os.path.join(self.tmp, "b.zip")
+        write_zip(p, CLEAN)
+        limit = 1024 ** 3
+        self.assertEqual(module._ZIP_BYTES, 1073741824)
+        for size, expect in ((limit, []), (limit + 1, ["Zip at most 1 GiB"])):
+            with self.subTest(size=size):
+                with mock.patch.object(module.os.path, "getsize", return_value=size):
+                    report = module.run(p, False)
+                self.assertEqual(sorted(set(f["rule"] for f in report.findings)), expect)
+                self.assertEqual([w for w in report.warnings if "Zip" in w["rule"]], [])
 
 
 class Refusals(Base):
@@ -439,12 +682,16 @@ class Constants(unittest.TestCase):
 
     @staticmethod
     def rendering(name, value):
-        for suffix, fmt in (("_GIB", "%d GiB"), ("_MIB", "%d MiB"), ("_GB", "%d GB"), ("_KB", "%d KB"), ("_RATIO", "%d:1")):
+        for suffix, fmt in (("_GIB", "%d GiB"), ("_MIB", "%d MiB"), ("_KIB", "%d KiB"), ("_RATIO", "%d:1")):
             if name.endswith(suffix):
                 return [fmt % value]
         return ["{:,}".format(value), str(value)]
 
     def test_every_limit_constant_matches_its_document(self):
+        """Every MAX_ and MIN_ constant quotes a sentence that is in the docs and holds its value.
+
+        All problems are collected and reported together, not just the first.
+        """
         with open(SCRIPT, encoding="utf-8") as fh:
             lines = fh.read().splitlines()
         docs = {}
@@ -452,20 +699,26 @@ class Constants(unittest.TestCase):
             with open(path, encoding="utf-8") as fh:
                 docs[key] = " ".join(fh.read().split())
         found = {}
+        problems = []
         for i, line in enumerate(lines):
-            m = re.match(r"((?:MANIFEST_)?MAX_[A-Z_]+) = (\d+)$", line)
+            m = re.match(r"((?:MANIFEST_)?M(?:AX|IN)_[A-Z_]+) = (\d+)$", line)
             if not m:
                 continue
             name, value = m.group(1), int(m.group(2))
             c = re.match(r'# (SKILL\.md|references/remote-config-and-manifest\.md): "(.*)"$', lines[i - 1])
-            self.assertIsNotNone(c, "%s has no quoted source comment" % name)
+            if c is None:
+                problems.append("%s has no quoted source comment" % name)
+                continue
             source, quote = c.group(1), c.group(2)
-            if name.startswith("MAX_"):
-                self.assertEqual(source, "SKILL.md", name)
-            self.assertIn(" ".join(quote.split()), docs[source], "%s: quote not found in %s" % (name, source))
+            if name.startswith("MAX_") and source != "SKILL.md":
+                problems.append("%s should quote SKILL.md, not %s" % (name, source))
+            if " ".join(quote.split()) not in docs[source]:
+                problems.append("%s: quote not found in %s: %r" % (name, source, quote))
             hits = [r for r in self.rendering(name, value) if re.search(r"(?<![\d,.])%s(?!,?\d)" % re.escape(r), quote)]
-            self.assertTrue(hits, "%s = %d does not appear in its quote" % (name, value))
+            if not hits:
+                problems.append("%s = %d does not appear in its quote" % (name, value))
             found[name] = value
+        self.assertEqual(problems, [], "\n".join(problems))
         self.assertGreaterEqual(len([n for n in found if n.startswith("MAX_")]), 8)
 
     def test_no_em_dashes(self):

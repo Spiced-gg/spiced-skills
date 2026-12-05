@@ -23,16 +23,16 @@ from html.parser import HTMLParser
 from urllib.parse import unquote
 
 # The commit of Spiced-gg/spiced-skills the rules below were read from.
-RULES_SOURCE = "Spiced-gg/spiced-skills@725eb0de8d29e31fa1695001e6be522e247f4fa5"
+RULES_SOURCE = "Spiced-gg/spiced-skills@4ef129c4c635c8dd46d916cfd1947aa25a313434"
 
 # ---------------------------------------------------------------------------
 # Limits. Each comment quotes the sentence the value comes from.
 # ---------------------------------------------------------------------------
 
-# SKILL.md: "The uploaded zip may be up to 1 GB."
-MAX_ZIP_GB = 1
-# SKILL.md: "At most 10,000 files."
-MAX_FILES = 10000
+# SKILL.md: "The uploaded zip may be up to 1 GiB (1,073,741,824 bytes)."
+MAX_ZIP_GIB = 1
+# SKILL.md: "At most 10,000 entries in the archive. Every entry counts: folders, and files that are left out of the build."
+MAX_ENTRIES = 10000
 # SKILL.md: "At most 2 GiB unpacked in total."
 MAX_UNPACKED_GIB = 2
 # SKILL.md: "At most 1024 MiB for any single file."
@@ -46,38 +46,37 @@ MAX_PATH_CHARS = 1024
 # SKILL.md: "A path over 1,024 characters, a single name over 255, or a name with a control character."
 MAX_NAME_CHARS = 255
 
-# references/remote-config-and-manifest.md: "A `platform.json` at the archive root, up to 16 KB, can declare:"
-MANIFEST_MAX_KB = 16
+# references/remote-config-and-manifest.md: "A `platform.json` at the archive root, up to 16 KiB (16,384 bytes), can declare:"
+MANIFEST_MAX_KIB = 16
 # references/remote-config-and-manifest.md: "The engine you built with, up to 40 characters."
 MANIFEST_MAX_ENGINE_CHARS = 40
 # references/remote-config-and-manifest.md: "A display name you would prefer, up to 200 characters."
 MANIFEST_MAX_NAME_CHARS = 200
-# references/remote-config-and-manifest.md: "Whole number, up to 7680."
+# references/remote-config-and-manifest.md: "Whole number from 1 to 7680."
 MANIFEST_MAX_MIN_WIDTH = 7680
-# references/remote-config-and-manifest.md: "Whole number, up to 4320."
+# references/remote-config-and-manifest.md: "Whole number from 1 to 4320."
 MANIFEST_MAX_MIN_HEIGHT = 4320
+# references/remote-config-and-manifest.md: "Whole number from 1 to 7680."
+MANIFEST_MIN_VIEWPORT = 1
 # references/remote-config-and-manifest.md: "Up to 64 settings, with names of 1 to 64 characters."
 MANIFEST_MAX_CONFIG_SETTINGS = 64
 # references/remote-config-and-manifest.md: "Up to 64 settings, with names of 1 to 64 characters."
 MANIFEST_MAX_CONFIG_NAME_CHARS = 64
 
-# Byte values. "GB" and "KB" are not defined in the documentation, so both the
-# decimal and the binary reading are kept: over the larger one is a finding,
-# between the two is a warning.
+# Byte values. Every documented size is a binary unit (GiB, MiB, KiB).
 _KIB = 1024
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
-_ZIP_LOW = MAX_ZIP_GB * 1000 ** 3
-_ZIP_HIGH = MAX_ZIP_GB * _GIB
+_ZIP_BYTES = MAX_ZIP_GIB * _GIB
 _UNPACKED_BYTES = MAX_UNPACKED_GIB * _GIB
 _FILE_BYTES = MAX_FILE_MIB * _MIB
 _HTML_BYTES = MAX_HTML_MIB * _MIB
-_MANIFEST_LOW = MANIFEST_MAX_KB * 1000
-_MANIFEST_HIGH = MANIFEST_MAX_KB * _KIB
+_MANIFEST_BYTES = MANIFEST_MAX_KIB * _KIB
 
-# Safety caps, not documented limits: stop walking shortly after the file limit.
-WALK_FILE_CAP = MAX_FILES + 100
-WALK_ENTRY_CAP = MAX_FILES * 5
+# Safety caps, not documented limits: stop walking a folder shortly after the
+# entry limit.
+WALK_FILE_CAP = MAX_ENTRIES + 100
+WALK_ENTRY_CAP = MAX_ENTRIES * 5
 # Bytes read from a JS or CSS file when looking for references to left-out files.
 TEXT_READ_CAP = _HTML_BYTES
 
@@ -102,6 +101,11 @@ SILENT_LEFTOVER_DIR = "__MACOSX"
 MANIFEST_KEYS = frozenset(
     ["engine", "name", "min_width", "min_height", "requires_cross_origin_isolation", "config"]
 )
+# references/remote-config-and-manifest.md: "Older templates carry keys that are
+# no longer read: `connect`, `entry`. Each is rejected by name: put `index.html`
+# at the archive root, and list backend origins on the listing's edit page."
+MANIFEST_RETIRED_KEYS = frozenset(["connect", "entry"])
+MANIFEST_RETIRED_FIX = "Remove it: put index.html at the archive root, and list backend origins on the listing's edit page."
 
 WINDOWS_RESERVED = frozenset(
     ["CON", "PRN", "AUX", "NUL"]
@@ -125,36 +129,53 @@ JS_MIME_TYPES = frozenset(
     ]
 )
 DATA_BLOCK_TYPE = "application/json"
-JS_URL_ATTRS_DOCUMENTED = frozenset(["href", "xlink:href", "action", "formaction"])
+
+# SKILL.md: "A `javascript:` URL is refused in `href`, `xlink:href`, `action`,
+# `formaction` on any element, and in the `src` or `data` of `<iframe>`,
+# `<frame>`, `<embed>`, `<object>`."
+JS_URL_ATTRS_ANY_ELEMENT = frozenset(["href", "xlink:href", "action", "formaction"])
+JS_URL_ELEMENT_ATTRS = frozenset(
+    (tag, attr) for tag in ("iframe", "frame", "embed", "object") for attr in ("src", "data")
+)
+# Not named by the documentation: a javascript: URL here is only a warning.
 JS_URL_ATTRS_OTHER = frozenset(["src", "data", "poster", "background", "cite"])
 
-# HTML Standard: the event handler content attributes, which are the attributes
-# of the GlobalEventHandlers and WindowEventHandlers interface mixins (the names
-# DocumentAndElementEventHandlers once held, oncopy, oncut and onpaste, are now
-# in GlobalEventHandlers). Source:
-# https://html.spec.whatwg.org/multipage/webappapis.html#idl-definitions
-# checked against https://html.spec.whatwg.org/multipage/indices.html#ix-event-handlers
-# Fetched 2026-12-01.
-EVENT_HANDLER_ATTRS = frozenset((
-    "onabort", "onafterprint", "onauxclick", "onbeforeinput", "onbeforematch",
-    "onbeforeprint", "onbeforetoggle", "onbeforeunload", "onblur", "oncancel",
-    "oncanplay", "oncanplaythrough", "onchange", "onclick", "onclose", "oncommand",
-    "oncontextlost", "oncontextmenu", "oncontextrestored", "oncopy", "oncuechange",
-    "oncut", "ondblclick", "ondrag", "ondragend", "ondragenter", "ondragleave",
-    "ondragover", "ondragstart", "ondrop", "ondurationchange", "onemptied", "onended",
-    "onerror", "onfocus", "onformdata", "onhashchange", "oninput", "oninvalid",
-    "onkeydown", "onkeypress", "onkeyup", "onlanguagechange", "onload", "onloadeddata",
-    "onloadedmetadata", "onloadstart", "onmessage", "onmessageerror", "onmousedown",
-    "onmouseenter", "onmouseleave", "onmousemove", "onmouseout", "onmouseover",
-    "onmouseup", "onoffline", "ononline", "onpagehide", "onpagereveal", "onpageshow",
-    "onpageswap", "onpaste", "onpause", "onplay", "onplaying", "onpopstate",
-    "onprogress", "onratechange", "onrejectionhandled", "onreset", "onresize",
-    "onscroll", "onscrollend", "onsecuritypolicyviolation", "onseeked", "onseeking",
-    "onselect", "onslotchange", "onstalled", "onstorage", "onsubmit", "onsuspend",
-    "ontimeupdate", "ontoggle", "onunhandledrejection", "onunload", "onvolumechange",
-    "onwaiting", "onwebkitanimationend", "onwebkitanimationiteration",
-    "onwebkitanimationstart", "onwebkittransitionend", "onwheel",
-))
+# SKILL.md: "Every `<iframe>` and `<frame>` loads a page from the build by
+# relative path; a frame onto another site never loads"
+FRAME_TAGS = frozenset(["iframe", "frame"])
+
+# SKILL.md, "Every script must be a FILE in the build": "Event-handler
+# attributes are matched by exact name, on any element. An attribute that only
+# starts with `on` (`once`, `only`, `onboarding`) is fine. These are the names
+# refused:" The list below is that block, copied as published. A test checks
+# the two are equal.
+EVENT_HANDLER_ATTRS = frozenset(
+    """
+    onabort onafterprint onanimationcancel onanimationend onanimationiteration
+    onanimationstart onauxclick onbeforeinput onbeforematch onbeforeprint
+    onbeforetoggle onbeforeunload onblur oncancel oncanplay
+    oncanplaythrough onchange onclick onclose oncontextlost
+    oncontextmenu oncontextrestored oncopy oncuechange oncut
+    ondblclick ondrag ondragend ondragenter ondragleave
+    ondragover ondragstart ondrop ondurationchange onemptied
+    onended onerror onfocus onformdata onfullscreenchange
+    onfullscreenerror ongotpointercapture onhashchange oninput oninvalid
+    onkeydown onkeypress onkeyup onlanguagechange onload
+    onloadeddata onloadedmetadata onloadstart onlostpointercapture onmessage
+    onmessageerror onmousedown onmouseenter onmouseleave onmousemove
+    onmouseout onmouseover onmouseup onoffline ononline
+    onpagehide onpageshow onpaste onpause onplay
+    onplaying onpointercancel onpointerdown onpointerenter onpointerleave
+    onpointermove onpointerout onpointerover onpointerup onpopstate
+    onprogress onratechange onrejectionhandled onreset onresize
+    onscroll onscrollend onsecuritypolicyviolation onseeked onseeking
+    onselect onselectionchange onselectstart onslotchange onstalled
+    onstorage onsubmit onsuspend ontimeupdate ontoggle
+    ontouchcancel ontouchend ontouchmove ontouchstart ontransitioncancel
+    ontransitionend ontransitionrun ontransitionstart onunhandledrejection onunload
+    onvolumechange onwaiting onwheel
+    """.split()
+)
 
 VERDICT_PASS = "PASSES the documented rules"
 VERDICT_FAIL = "WOULD BE REJECTED"
@@ -169,7 +190,8 @@ NOT_CHECKED_ALWAYS = [
     "Card-details fields.",
     "Crypto miners.",
     "Whether anything in the build assumes a signed-in player.",
-    "Parse problems html.parser cannot report reliably, beyond unterminated comments, tags and script elements.",
+    "Parse problems html.parser cannot report reliably, beyond unterminated comments, tags, script elements, CDATA sections and declarations.",
+    "Whether content before <head> in the entry document starts a <body> without a <body> tag (only an explicit <body> tag before <head> is checked).",
     "Script, handlers or HTML your code creates at runtime (for example through innerHTML).",
 ]
 EXIT_PASS, EXIT_FAIL, EXIT_REFUSED = 0, 1, 2
@@ -354,6 +376,8 @@ class ZipSource(object):
         except (zipfile.BadZipFile, OSError) as exc:
             raise Refused("Not a readable zip archive (%s)." % type(exc).__name__)
         self.zip_size = os.path.getsize(path)
+        # Every entry in the central directory: files, folders, links, left-out files.
+        self.entry_count = len(self.zf.infolist())
 
     def top_level_marker(self):
         for info in self.zf.infolist():
@@ -422,11 +446,12 @@ class BuildHTMLParser(HTMLParser):
     def __init__(self):
         HTMLParser.__init__(self, convert_charrefs=True)
         self.head_count = 0
+        self.body_before_head = False
         self.inline_scripts = 0
         self.unclear_scripts = 0
         self.src_with_body = 0
         self.script_srcs = []
-        self.iframes = []
+        self.frames = []
         self.event_attrs = []
         self.event_lookalikes = []
         self.js_urls = []
@@ -442,12 +467,15 @@ class BuildHTMLParser(HTMLParser):
             elif re.fullmatch(r"on[a-z][a-z0-9_\-]*", name):
                 self.event_lookalikes.append((tag, name))
             if value and classify_url(value) == "a javascript: URL":
-                if name in JS_URL_ATTRS_DOCUMENTED:
+                if name in JS_URL_ATTRS_ANY_ELEMENT or (tag, name) in JS_URL_ELEMENT_ATTRS:
                     self.js_urls.append((tag, name))
                 elif name in JS_URL_ATTRS_OTHER:
                     self.js_urls_other.append((tag, name))
         if tag == "head":
             self.head_count += 1
+        elif tag == "body":
+            if self.head_count == 0:
+                self.body_before_head = True
         elif tag == "script":
             self._in_src_script = False
             if "src" in first:
@@ -459,8 +487,8 @@ class BuildHTMLParser(HTMLParser):
                     self.inline_scripts += 1
                 elif kind != DATA_BLOCK_TYPE:
                     self.unclear_scripts += 1
-        elif tag == "iframe":
-            self.iframes.append((first.get("src"), "srcdoc" in first))
+        elif tag in FRAME_TAGS:
+            self.frames.append((tag, first.get("src"), "srcdoc" in first))
 
     def handle_endtag(self, tag):
         if tag == "script":
@@ -472,12 +500,23 @@ class BuildHTMLParser(HTMLParser):
             self._in_src_script = False
 
     def unterminated(self):
-        """What is left open at the end of input, or None."""
+        """What is left open at the end of input, or None.
+
+        SKILL.md: "An unterminated comment, tag, script element, CDATA section
+        or declaration (`<!...`, `<?...`) is refused rather than guessed at."
+        Without close(), html.parser keeps an unfinished construct in rawdata,
+        the same way on Python 3.8 and 3.15 (the oldest supported and the
+        newest checked).
+        """
         if getattr(self, "cdata_elem", None) == "script":
             return "script element"
         rest = self.rawdata
         if rest.startswith("<!--"):
             return "comment"
+        if rest.startswith("<![CDATA["):
+            return "CDATA section"
+        if rest.startswith(("<!", "<?")):
+            return "declaration"
         if re.match(r"</?[A-Za-z]", rest):
             return "tag"
         return None
@@ -506,6 +545,14 @@ def scan_html(source, entry, is_entry, files_by_path, report):
                 path,
                 "Found %d <head> element%s; the SDK is injected into it." % (p.head_count, "" if p.head_count == 1 else "s"),
                 "Give index.html exactly one <head>...</head> element.",
+            )
+        elif p.body_before_head:
+            # SKILL.md: "the document must contain exactly one `<head>` element, before any `<body>`"
+            report.fail(
+                "Entry document <head> must come before <body>",
+                path,
+                "A <body> tag comes before the <head> element; the SDK is injected into the <head>.",
+                "Move the <head>...</head> element above <body>.",
             )
         left_open = p.unterminated()
         if left_open:
@@ -547,21 +594,21 @@ def scan_html(source, entry, is_entry, files_by_path, report):
         report.warn(
             "Attribute that looks like an event handler",
             path,
-            "<%s> has an %s attribute; the name looks like an event handler but is not one the HTML Standard defines. The documentation names onclick and onload as examples and does not list which names are refused." % (safe_name(tag), safe_name(name)),
-            "Remove it, or if it is meant as a handler, attach the behaviour from a .js file with addEventListener.",
+            "<%s> has an %s attribute; the name starts with on but is not on the documentation's list of refused names, so it does not get the upload refused. If it is meant as a handler, the policy will not run it." % (safe_name(tag), safe_name(name)),
+            "If it is meant as a handler, attach the behaviour from a .js file with addEventListener.",
         )
     for tag, name in p.js_urls:
         report.fail(
             "No javascript: URLs",
             path,
-            "<%s %s> is a javascript: URL; it is inline script to the policy." % (safe_name(tag), safe_name(name)),
+            "<%s %s> is a javascript: URL; it is inline script to the policy, and the documentation lists this attribute as refused." % (safe_name(tag), safe_name(name)),
             "Use a real link or button and attach behaviour from a .js file.",
         )
     for tag, name in p.js_urls_other:
         report.warn(
             "javascript: URL in another attribute",
             path,
-            "<%s %s> is a javascript: URL; the policy blocks it, though the documentation names only href and form action." % (safe_name(tag), safe_name(name)),
+            "<%s %s> is a javascript: URL; the policy blocks it, though the documentation does not list this attribute on this element as refused." % (safe_name(tag), safe_name(name)),
             "Remove it and do the work from a .js file.",
         )
     for src in p.script_srcs:
@@ -588,24 +635,24 @@ def scan_html(source, entry, is_entry, files_by_path, report):
                 report.warn("<script src> outside the build", path, "A <script src> climbs above the build root with ..", "Point it at a file inside the build.")
             elif target not in files_by_path:
                 report.warn("<script src> not found", path, "A <script src> points at a file that is not in the build.", "Add the file or fix the path.")
-    for src, has_srcdoc in p.iframes:
+    for tag, src, has_srcdoc in p.frames:
         if src is None or not src.strip():
             if has_srcdoc:
-                report.warn("<iframe> without a build page", path, "An <iframe> uses srcdoc instead of loading a page from the build by relative path.", "Put the page in the build and load it with a relative src.")
+                report.warn("<%s> without a build page" % tag, path, "An <%s> uses srcdoc instead of loading a page from the build by relative path." % tag, "Put the page in the build and load it with a relative src.")
             continue
         kind = classify_url(src)
         why = None
         if kind:
-            why = "An <iframe> src is %s, not a relative path into the build." % kind
+            why = "A <%s> src is %s, not a relative path into the build." % (tag, kind)
         else:
             target, escapes = resolve_relative(path, src)
             if escapes:
-                why = "An <iframe> src climbs above the build root with .."
+                why = "A <%s> src climbs above the build root with .." % tag
             elif target not in files_by_path:
-                why = "An <iframe> src points at a file that is not in the build."
+                why = "A <%s> src points at a file that is not in the build." % tag
         if why:
             report.warn(
-                "<iframe> must load a page from the build",
+                "<%s> must load a page from the build" % tag,
                 path,
                 why + " A frame onto another site never loads; the documentation does not say whether the upload is refused.",
                 "Put the page in the build and load it by relative path.",
@@ -620,13 +667,15 @@ def scan_html(source, entry, is_entry, files_by_path, report):
 
 def check_manifest(source, entry, report):
     rule = "platform.json uses only documented keys and shapes"
-    if entry.size > _MANIFEST_HIGH:
-        report.fail(rule, entry.path, "It is %s, over %d KB under either reading of KB." % (human(entry.size), MANIFEST_MAX_KB), "Trim it to the documented keys.")
+    if entry.size > _MANIFEST_BYTES:
+        report.fail(rule, entry.path, "It is %d bytes, over %d KiB (%s bytes)." % (entry.size, MANIFEST_MAX_KIB, format(_MANIFEST_BYTES, ",")), "Trim it to the documented keys.")
         return
-    if entry.size > _MANIFEST_LOW:
-        report.warn(rule, entry.path, "It is %d bytes: over %d KB if KB means 1000 bytes, under it if 1024." % (entry.size, MANIFEST_MAX_KB), "Keep it under %d bytes to be safe." % _MANIFEST_LOW)
+    # references/remote-config-and-manifest.md: "A `platform.json` of zero bytes is rejected too; leave the file out instead."
+    if entry.size == 0:
+        report.fail(rule, entry.path, "It is empty; a platform.json of zero bytes is rejected.", "Leave the file out instead.")
+        return
     try:
-        data = json.loads(source.read(entry, _MANIFEST_HIGH).decode("utf-8"))
+        data = json.loads(source.read(entry, _MANIFEST_BYTES).decode("utf-8"))
     except Exception:  # noqa: BLE001 - any parse failure is a finding
         report.fail(rule, entry.path, "It is not valid UTF-8 JSON; a value in the wrong shape rejects the whole manifest.", "Make it a valid JSON object.")
         return
@@ -634,7 +683,9 @@ def check_manifest(source, entry, report):
         report.fail(rule, entry.path, "The top level is not a JSON object.", "Make it a JSON object.")
         return
     for key in data:
-        if key not in MANIFEST_KEYS:
+        if key in MANIFEST_RETIRED_KEYS:
+            report.fail(rule, entry.path, "Key %s is no longer read; older templates carry it, and it is rejected by name." % key, MANIFEST_RETIRED_FIX)
+        elif key not in MANIFEST_KEYS:
             report.fail(rule, entry.path, "Unknown key %s; any key outside the documented list rejects the whole manifest." % safe_name(key), "Remove it. Allowed keys: %s." % ", ".join(sorted(MANIFEST_KEYS)))
 
     def bad(key, why):
@@ -654,10 +705,8 @@ def check_manifest(source, entry, report):
                 bad(key, "must be a whole number.")
             elif isinstance(v, float) and not v.is_integer():
                 bad(key, "must be a whole number.")
-            elif v < 0:
-                bad(key, "must not be negative.")
-            elif v > limit:
-                bad(key, "is over %d." % limit)
+            elif not MANIFEST_MIN_VIEWPORT <= v <= limit:
+                bad(key, "must be a whole number from %d to %d." % (MANIFEST_MIN_VIEWPORT, limit))
             elif isinstance(v, float):
                 report.warn(rule, entry.path, "%s is written with a decimal point; the documentation does not say whether that counts as a whole number." % key, "Write it without a decimal point.")
     if "requires_cross_origin_isolation" in data and not isinstance(data["requires_cross_origin_isolation"], bool):
@@ -764,21 +813,40 @@ def classify_served(entries, report):
     return served, left
 
 
-def check_limits(source, served, left, truncated, report):
+def check_entry_count(source, entries, truncated, report):
+    """SKILL.md: "At most 10,000 entries in the archive. Every entry counts:
+    folders, and files that are left out of the build." Returns the count."""
+    rule = "At most %s entries" % format(MAX_ENTRIES, ",")
+    fix = "Remove unused files and folders, including ones that are left out of the build."
+    if source.is_zip:
+        n = source.entry_count
+        if n > MAX_ENTRIES:
+            report.fail(rule, "", "The zip has %d entries, counting folders and left-out files." % n, fix)
+        if truncated:
+            report.not_checked.append("Entries after the first %d (the walk stopped there)." % len(entries))
+        return n
+    # A folder is not an archive yet: whether folders become entries depends on
+    # the zip tool, so only the files alone are certain to count.
+    n_files = sum(1 for e in entries if e.kind != "dir")
+    n_dirs = len(entries) - n_files
+    more = " at least" if truncated else ""
+    if n_files > MAX_ENTRIES:
+        report.fail(rule, "", "There are%s %d files, counting left-out ones, before any folder entries." % (more, n_files), fix)
+    elif n_files + n_dirs > MAX_ENTRIES:
+        report.warn(
+            rule,
+            "",
+            "There are%s %d files and %d folders. The files alone are under the limit, but the zip goes over it if the zip tool writes an entry for each folder." % (more, n_files, n_dirs),
+            "Remove unused files and folders, or run this on the zip you will upload to count its actual entries.",
+        )
+    if truncated:
+        report.not_checked.append("Entries after the first %d (the walk stopped there)." % len(entries))
+    return n_files + n_dirs
+
+
+def check_limits(source, served, left, report):
     all_files = served + left
     n_served, n_all = len(served), len(all_files)
-    rule = "At most %s files" % format(MAX_FILES, ",")
-    if truncated:
-        why = "Stopped after %d files; there are more than %s." % (n_all, format(MAX_FILES, ","))
-        if n_served > MAX_FILES:
-            report.fail(rule, "", why, "Remove unused files.")
-        else:
-            report.warn(rule, "", why + " Entries past that point were not checked.", "Remove unused files.")
-        report.not_checked.append("Entries after the first %d files (the walk stopped there)." % n_all)
-    elif n_served > MAX_FILES:
-        report.fail(rule, "", "%d served files." % n_served, "Remove unused files.")
-    elif n_all > MAX_FILES:
-        report.warn(rule, "", "%d files counting left-out ones, %d served; the documentation does not say whether left-out files count." % (n_all, n_served), "Remove the left-out files.")
 
     t_served = sum(e.size for e in served)
     t_all = sum(e.size for e in all_files)
@@ -804,11 +872,9 @@ def check_limits(source, served, left, truncated, report):
 
     if source.is_zip:
         z = source.zip_size
-        rule = "Zip at most %d GB" % MAX_ZIP_GB
-        if z > _ZIP_HIGH:
-            report.fail(rule, "", "The zip is %s." % human(z), "Compress textures and audio and remove unused assets.")
-        elif z > _ZIP_LOW:
-            report.warn(rule, "", "The zip is %d bytes: over %d GB if GB means 10^9 bytes, under it if 2^30." % (z, MAX_ZIP_GB), "Get it under %d bytes to be safe." % _ZIP_LOW)
+        rule = "Zip at most %d GiB" % MAX_ZIP_GIB
+        if z > _ZIP_BYTES:
+            report.fail(rule, "", "The zip is %d bytes, over %d GiB (%s bytes)." % (z, MAX_ZIP_GIB, format(_ZIP_BYTES, ",")), "Compress textures and audio and remove unused assets.")
     else:
         report.not_checked.append("Zipped size and per-file compression ratio: run this on the zip you will upload to check them.")
     return n_served, n_all, t_served, t_all
@@ -895,7 +961,8 @@ def run(target, force):
 
     check_paths(entries, report)
     served, left = classify_served(entries, report)
-    n_served, n_all, t_served, t_all = check_limits(source, served, left, truncated, report)
+    n_entries = check_entry_count(source, entries, truncated, report)
+    n_served, n_all, t_served, t_all = check_limits(source, served, left, report)
 
     entry_doc = check_entry_location(entries, files_by_path, report)
     for e in served:
@@ -915,6 +982,7 @@ def run(target, force):
         report.not_checked.append("A NUL character in a zip entry name (Python's zipfile cuts the name there).")
     report.stats = {
         "kind": "zip" if source.is_zip else "folder",
+        "entries": n_entries,
         "files": n_all,
         "served_files": n_served,
         "unpacked_bytes": t_all,
@@ -943,7 +1011,8 @@ def print_text(target, report, out):
     w = out.write
     w((VERDICT_PASS if passed else VERDICT_FAIL) + "\n\n")
     s = report.stats
-    detail = "%s, %d files (%d served), %s unpacked" % (s["kind"], s["files"], s["served_files"], human(s["unpacked_bytes"]))
+    entries = "%d entries" % s["entries"] if s["kind"] == "zip" else "%d files and folders" % s["entries"]
+    detail = "%s, %s, %d files (%d served), %s unpacked" % (s["kind"], entries, s["files"], s["served_files"], human(s["unpacked_bytes"]))
     if s["zip_bytes"] is not None:
         detail += ", %s zipped" % human(s["zip_bytes"])
     w("Checked: %s (%s)\n\n" % (safe(target), detail))
