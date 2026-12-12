@@ -27,6 +27,7 @@ A plain zip with no SDK calls needs none of these. Open the one the task touches
 - [references/own-backend.md](references/own-backend.md): read when the game calls a server the developer runs, verifies player identity tokens, or sends its own analytics.
 - [references/mobile.md](references/mobile.md): read when the game should play on phones and tablets.
 - [references/godot.md](references/godot.md): read when the game is a Godot 4 web export.
+- [references/release-notes.md](references/release-notes.md): read when uploading a new build with a version number or a changelog.
 
 ## The build
 

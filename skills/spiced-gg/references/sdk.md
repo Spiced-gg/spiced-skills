@@ -110,6 +110,7 @@ it.
 Who can play:
 
 - Spiced Plus members, from the Beta Zone.
+- Founding developers.
 - Developers running a playtest of their own.
 - Testers you invite. **Create an invite** on the Listing tab gives a code and
   a link for one person, who needs a free Spiced account but not Plus. The code
