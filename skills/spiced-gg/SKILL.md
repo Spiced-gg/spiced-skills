@@ -180,7 +180,7 @@ Run `python3 scripts/check_build.py <folder or zip>` from this skill's folder. I
 - [ ] No `<script src>` pointing off the build.
 - [ ] No ads from a third-party ad network.
 - [ ] Every `<iframe>` and `<frame>` loads a page from the build by relative path; a frame onto another site never loads, and the archive holds the game itself, not a page embedding one hosted elsewhere.
-- [ ] No link to a store or payment page elsewhere (another store, a checkout or a donation page), no third-party ad network, no card-details field and no crypto miner, in any file; the build is rejected at upload otherwise. A build that calls a game portal's ad SDK is held for review.
+- [ ] No link to a store or payment page elsewhere (another store, a checkout or a donation page), no third-party ad network, no card-details field, no crypto miner and no wording that offers players an ad (a "Watch ad" button, for example), in any file; the build is rejected at upload otherwise. A build that calls a game portal's ad SDK is held for review.
 - [ ] The entry document has exactly one `<head>`, before `<body>`, and parses cleanly.
 - [ ] No two paths differ only in case.
 - [ ] Under 10,000 files, 2 GiB unpacked, 1024 MiB per file, 8 MiB per HTML file, 1 GiB zipped.
