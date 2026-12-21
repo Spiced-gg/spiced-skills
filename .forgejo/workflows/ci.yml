@@ -1,0 +1,41 @@
+# Forgejo CI. When .forgejo/workflows exists, Forgejo reads it and skips
+# .github/workflows, which stays as it is for GitHub. The Forgejo runners have
+# no setup-python toolcache, so each Python version runs in its official
+# container image. The slim images carry neither Node (which actions/checkout
+# needs) nor git, so the first step installs both from the image's own Debian.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (Python ${{ matrix.python }})
+    runs-on: docker
+    container:
+      image: python:${{ matrix.python }}-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.8 is the oldest supported version; 3 is the current release.
+        python: ["3.8", "3"]
+    steps:
+      - name: Install Node and git for actions/checkout
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends nodejs git ca-certificates > /dev/null
+          node --version
+          git --version
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Unit tests
+        run: python3 --version && python3 -m unittest -v
