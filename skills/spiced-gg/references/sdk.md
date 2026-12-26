@@ -40,6 +40,7 @@ replaced by it. Every check that matters happens on the server.
 | `consumeItem(itemId)` | Uses up one unit of a consumable item. Promise for `{ quantity }`, the units left. Rejects if the player has none, or if the item is permanent. Grant the benefit, then consume. |
 | `getAchievements()` | Promise for `{ achievements }`, each `{ key, name, description, hidden, earned, earnedAt? }` for the current player. Approved achievements only, so your own drafts are absent. |
 | `unlockAchievement(key)` | Unlocks one of your approved achievements for this player. Safe to call every time the moment happens: only the first call unlocks it. Promise for `{ unlocked, achievement? }`, where `unlocked` is true only that first time. Never rejects. The platform shows the player its own unlock notice. |
+| `market` | The player market: `get()`, `browse()`, `coins()`, `sell()`, `buy()`, `setPrice()`, `takeBack()`, `received()`, `find()` and `grow()`. See Player market. |
 | `signalReady()` | Tells the shell the game finished loading so it can drop its spinner. Cosmetic, safe to never call. |
 | `openExternal(url)` | Asks the shell to open an external link; the iframe has no popup permission of its own. |
 

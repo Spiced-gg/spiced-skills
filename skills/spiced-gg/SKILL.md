@@ -20,6 +20,7 @@ A plain zip with no SDK calls needs none of these. Open the one the task touches
 
 - [references/sdk.md](references/sdk.md): read before calling anything on `window.spiced`: every member, error codes, saves, and what signed-out, demo and playtest sessions can do; also when running a playtest (beta) build, inviting testers or reading their feedback.
 - [references/leaderboards-and-verified.md](references/leaderboards-and-verified.md): read when submitting or showing scores, the daily board, or opting into the Verified anti-cheat tier.
+- [references/player-market.md](references/player-market.md): read when players should buy from and sell to each other.
 - [references/achievements.md](references/achievements.md): read when declaring or unlocking achievements.
 - [references/items.md](references/items.md): read when selling or consuming in-game items.
 - [references/events.md](references/events.md): read when sending analytics events with `track()`.
